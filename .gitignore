@@ -1,0 +1,29 @@
+# Colcon / build artifacts
+build/
+install/
+log/
+.cache/
+src/
+
+# Experiment data
+bags/
+dumps/
+
+# Other 
+contact_timing_uncertainty/
+go2-convex-mpc/
+quadruped_temp/
+
+# Personal working docs (notes / TODOs / plans)
+CLAUDE.md
+ROBUST_PHASE_TIMELINE.md
+DocumentTODO.md
+plan.md
+todo.md
+todo1.md
+perceptive_locomotion_guide.md
+
+# IDE / state
+.claude/
+.vscode/
+.idea/
