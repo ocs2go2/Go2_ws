@@ -27,3 +27,7 @@ perceptive_locomotion_guide.md
 .claude/
 .vscode/
 .idea/
+
+__pycache__/
+
+*.pyc

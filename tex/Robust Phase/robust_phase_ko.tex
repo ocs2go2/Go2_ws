@@ -1,0 +1,453 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage{fontspec}
+\setmainfont{Noto Sans CJK KR}
+\setmonofont{DejaVu Sans Mono}
+\usepackage{amsmath,amssymb,bm,geometry,booktabs,array,enumitem,xcolor,hyperref}
+\geometry{margin=2.35cm}
+\hypersetup{colorlinks=true,linkcolor=blue!55!black,urlcolor=blue!55!black}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\emergencystretch}{2em}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\T}{\mathsf{T}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+
+\title{OCS2 보행 로봇 MPC:\\최종 Robust Phase 통합과 작동 방식}
+\author{\texttt{ocs2\_quadruped\_controller} 구현 설명서}
+\date{2026년 8월 25일}
+
+\begin{document}
+\sloppy
+\maketitle
+\begin{abstract}
+이 문서는 Go2 perceptive OCS2 제어기에 적용된 최종 robust phase의 구조와 전체 작동 흐름을 설명한다.
+Robust phase는 별도 solver가 아니며 foothold나 접촉 시각을 새로운 변수로 최적화하지 않는다. Nominal
+centroidal MPC와 같은 상태 및 입력을 사용하면서 touchdown 직전 구간의 cost와 constraint를 교체한다.
+Nominal running cost, $\bm{x}_{\rm ref}$와 $\bm{u}_{\rm ref}$ 생성, perceptive terrain 처리, leg별 robust
+window, SQP가 만드는 foot motion, foothold와 WBC 출력의 관계를 코드 구현 기준으로 정리한다.
+\end{abstract}
+\tableofcontents
+\newpage
+
+\section{전체 작동 흐름}
+\begin{equation*}
+\begin{array}{c}
+\text{elevation map과 planar region}\\ \downarrow\\
+\text{terrain 동기화와 convex region 선택}\\ \downarrow\\
+\text{terrain-aware body/swing reference와 mode schedule}\\ \downarrow\\
+\text{leg별 robust window }[t_a,t_b]\\ \downarrow\\
+\text{전체 horizon에 대한 SQP }\{\bm{x}_k,\bm{u}_k\}_{k=0}^{N}\\ \downarrow\\
+\text{policy sample }(\bm{x}^*,\bm{u}^*,\sigma^*)\\ \downarrow\\
+\text{WBC, joint position/velocity/torque command}
+\end{array}
+\end{equation*}
+
+핵심 사항은 다음과 같다.
+\begin{enumerate}
+ \item Nominal과 robust phase의 MPC 최적화 변수는 완전히 같다.
+ \item Horizon의 모든 stance, swing, robust 구간을 한 번에 최적화한다. Phase별로 cost와 constraint의
+       활성 여부만 바뀐다.
+ \item Contact mode와 event time은 gait schedule이 제공하며 SQP가 contact timing을 최적화하지 않는다.
+ \item Foothold는 독립 변수가 아니라 touchdown 시 최적화된 base pose와 joint angle의 forward-kinematics 결과이다.
+ \item 현재 guard normal은 $\bm n=\bm e_z$이다. Robust 항은 수직 위치와 접근 속도에 직접 작용하고,
+       수평 landing 위치는 주로 perceptive polygon이 제한한다.
+ \item Measured-contact splice는 robust OCP와 별개이며 현재 설정에서는 비활성화되어 있다.
+\end{enumerate}
+
+\section{Nominal MPC 변수와 문제 구조}
+Go2 full-centroidal model의 node state와 input은
+\begin{equation}
+ \bm x_k=\begin{bmatrix}\bm h_{G,k}/m\\\bm q_{b,k}\\\bm q_{j,k}\end{bmatrix}\in\R^{24},
+ \qquad
+ \bm u_k=\begin{bmatrix}\bm f_{FL,k}\\\bm f_{FR,k}\\\bm f_{RL,k}\\\bm f_{RR,k}\\
+ \dot{\bm q}_{j,k}\end{bmatrix}\in\R^{24}
+\end{equation}
+이다. State는 normalized centroidal momentum 6개, base pose 6개, joint angle 12개로 구성된다. Input은
+contact force 12개와 joint velocity 12개이다. Joint torque는 MPC 입력이 아니라 WBC가 계산한다.
+
+Robust phase는 $\bm x_k,\bm u_k$에 변수를 추가하지 않는다. $p_{\rm foothold},g,\dot g,t_a,t_b,
+\bm p_{\rm plane},d,v_{\max}$는 parameter 또는 파생량이다. 전체 multiple-shooting OCP는
+\begin{align}
+ \min_{\{\bm x_k,\bm u_k\}}&\quad \Phi(\bm x_N)+
+ \sum_{k=0}^{N-1}\ell(\bm x_k,\bm u_k,t_k)\Delta t,\\
+ \text{s.t.}&\quad \bm x_{k+1}=F_k(\bm x_k,\bm u_k),\\
+ &\quad \bm c_{\sigma_k}(\bm x_k,\bm u_k)=\bm0,\qquad
+ \bm h_{\sigma_k}(\bm x_k,\bm u_k)\geq\bm0
+\end{align}
+이다. 현재 값은 horizon 2.0 s, shooting interval 0.02 s, solve당 SQP 2회, 목표 MPC rate 10 Hz로,
+약 100개의 interval을 함께 푼다.
+
+\section{Nominal Running Cost와 Reference 생성}
+\subsection{Running cost 구성}
+표준 running-cost collection에 직접 등록되는 항은 \texttt{baseTrackingCost}이다.
+\begin{equation}
+ \ell_{\rm base}=\frac12(\bm x-\bm x_{\rm ref})^\T Q(\bm x-\bm x_{\rm ref})
+ +\frac12(\bm u-\bm u_{\rm ref})^\T R(\bm u-\bm u_{\rm ref}).
+ \label{eq:base-cost-ko}
+\end{equation}
+State-input cross-weight는 없다. $\delta\bm x=\bm x-\bm x_{\rm ref}$,
+$\delta\bm u=\bm u-\bm u_{\rm ref}$라 하면
+\begin{align}
+ \ell_x&=Q\delta\bm x,& \ell_u&=R\delta\bm u,\\
+ \ell_{xx}&=Q,& \ell_{uu}&=R,& \ell_{ux}&=0
+\end{align}
+이다. Friction-cone relaxed barrier, self-collision, perceptive foothold-polygon, foot-SDF와 선택적 body-SDF는
+soft-constraint wrapper를 통해 stage objective에 들어간다. Zero force, zero foot velocity, nominal swing
+normal velocity는 equality constraint이며 tracking cost가 아니다. 현재 구현에는 별도 terminal tracking
+cost가 등록되지 않는다.
+
+\subsection{Weight matrix Q와 R의 생성}
+현재 \texttt{task.info}에서 읽는 $Q$의 diagonal block은
+\begin{align}
+ \operatorname{diag}(Q_{\rm momentum})&=[15,15,100,10,30,30],\\
+ \operatorname{diag}(Q_{\rm base})&=[1000,1000,1500,100,300,300],\\
+ \operatorname{diag}(Q_{\rm joint})&=[5,5,2.5]\quad\text{(네 leg에 반복)}
+\end{align}
+이다. Base, 특히 높이를 강하게 추종하므로 swing 및 robust 보정은 body보다 leg joint가 더 많이 흡수한다.
+
+$R_{\rm task}$의 앞 12개 좌표는 contact-force deviation, 뒤 12개는 task-space foot-velocity weight이다.
+초기 nominal configuration에서 actuated-joint column으로 stacked Jacobian $J_{bf}\in\R^{12\times12}$을
+계산하고 joint-velocity block을
+\begin{equation}
+ R_{\dot q\dot q}=J_{bf}^{\T}R_{\rm foot\ velocity}J_{bf}
+\end{equation}
+로 덮어쓴다. Force block은 원래 값을 유지한다. 현재 전체 scale은 $10^{-3}$, force entry는 1,
+foot-velocity entry는 5000이다.
+
+\subsection{Command에서 target pose 생성}
+\texttt{TargetManager}는 joystick 또는 \texttt{/cmd\_vel}을 매 cycle 처리한다. Body-frame translation
+command $\bm v_{\rm cmd}^B$를 현재 base orientation으로 world frame에 변환한다.
+\begin{equation}
+ \bm v_{\rm cmd}^W=R_{WB}(\bm\theta_{b,\rm meas})\bm v_{\rm cmd}^B.
+\end{equation}
+$T_h=\texttt{mpc.timeHorizon}$에 대해
+\begin{align}
+ x_{\rm goal}&=x_{\rm meas}+v_{\rm cmd,x}^WT_h,&
+ y_{\rm goal}&=y_{\rm meas}+v_{\rm cmd,y}^WT_h,\\
+ \psi_{\rm goal}&=\psi_{\rm meas}+\dot\psi_{\rm cmd}T_h,&
+ \theta_{\rm goal}&=0,&\phi_{\rm goal}&=0
+\end{align}
+으로 target을 만든다. Perceptive path의 높이는
+\begin{equation}
+ z_{\rm goal}=z_{\rm terrain}(x_{\rm goal},y_{\rm goal})+h_{\rm COM}
+\end{equation}
+이다. Down-step guard는 낮은 step에 충분히 접근할 때까지 조기 하강을 막고 terrain data가 없으면 measured
+base height를 유지한다.
+
+\subsection{Raw state reference x-ref}
+$t_0=t_{\rm observation}$, $t_f=t_0+T_h$에 두 knot를 만든다.
+\begin{align}
+ \bm x_{0,\rm ref}&=
+ \begin{bmatrix}\bm v_{\rm cmd}^W\\\bm0_3\\\bm q_{b,\rm meas}\\\bm q_{j,\rm default}\end{bmatrix},&
+ \bm x_{f,\rm ref}&=
+ \begin{bmatrix}\bm v_{\rm cmd}^W\\\bm0_3\\\bm q_{b,\rm goal}\\\bm q_{j,\rm default}\end{bmatrix}.
+\end{align}
+처음 세 normalized-momentum 좌표가 이 model의 COM linear velocity이므로 두 knot 모두 commanded velocity를
+넣는다. \texttt{getDesiredState(t)}는
+\begin{equation}
+ \bm x_{\rm ref,raw}(t)=(1-\alpha)\bm x_{0,\rm ref}+\alpha\bm x_{f,\rm ref},
+ \qquad \alpha=\frac{t-t_0}{t_f-t_0}
+\end{equation}
+로 선형 보간하고 구간 밖에서는 zero-order extrapolation한다. 따라서 COM velocity는 일정하고 angular
+momentum reference는 0, base pose는 measured pose에서 goal로 이동하며 joint reference는 default posture이다.
+
+\subsection{Perceptive state reference 수정}
+Reference manager는 raw trajectory로 nominal foothold와 region을 먼저 선택한 뒤 horizon을 21개 시각으로
+sampling한다. 각 sample의 base height와 pitch를 smooth planar height, terrain normal, support projection,
+blending/rate limit, down-step guard로 수정한다. 실제 cost에 들어가는 reference는
+\begin{equation}
+ \bm x_{\rm ref}(t)=\operatorname{Interp}
+ \left(\{\bm x_{\rm terrain\ aware,j}\}_{j=0}^{20}\right)
+\end{equation}
+이다. 주로 base $z$와 pitch가 바뀌고 commanded momentum, horizontal path, yaw, default joint reference는
+raw interpolation을 유지한다.
+
+\subsection{Mode-dependent input reference u-ref}
+\texttt{TargetManager}의 zero \texttt{inputTrajectory}는 입력 차원을 유지하는 placeholder이다.
+\path{LeggedRobotStateInputQuadraticCost}는 이 값을 쓰지 않고 현재 contact flag로 reference를 직접 만든다.
+$c_i(t)\in\{0,1\}$, $N_c(t)=\sum_{i=1}^4c_i(t)$라 하면
+\begin{equation}
+ \bm f_{i,\rm ref}(t)=
+ \begin{cases}[0,0,mg/N_c(t)]^\T,&c_i=1,\ N_c>0,\\\bm0,&c_i=0,\end{cases}
+ \qquad \dot{\bm q}_{j,\rm ref}=\bm0.
+ \label{eq:uref-ko}
+\end{equation}
+즉 total weight $mg$를 scheduled stance foot에 균등 분배한다. Horizontal force, swing-foot force,
+joint-velocity reference는 0이다. Two-leg stance에서는 각 발이 $mg/2$, four-leg stance에서는 $mg/4$를
+받는다. Robust leg는 touchdown 전까지 swing이므로 force reference와 실제 force constraint가 모두 0이며,
+optimized joint velocity가 zero reference에서 벗어나 $g,\dot g$ 조건을 만든다. Touchdown 또는 splice 후에는
+새 stance set에 weight-compensation reference가 재분배된다.
+
+\subsection{한 cycle의 reference 경로}
+\begin{equation*}
+\begin{array}{c}
+\text{joystick 또는 \texttt{/cmd\_vel}}\rightarrow
+\bm v_{\rm cmd}^W,\bm q_{b,\rm goal}\\
+\downarrow\\
+\text{state knot 2개와 zero placeholder input knot}\rightarrow\text{보간}\\
+\downarrow\\
+\text{21-node terrain-aware 수정}\rightarrow\bm x_{\rm ref}(t)\\[1mm]
+\text{mode schedule }\sigma(t)\rightarrow\text{stance foot 체중 분배}\rightarrow\bm u_{\rm ref}(t)
+\end{array}
+\end{equation*}
+
+\section{Perceptive Reference 준비}
+제어기는 \path{/convex_plane_decomposition_ros/planar_terrain}의 grid map과 planar region을 받는다.
+\texttt{PlanarTerrainReceiver}가 solver synchronization point에서 최신 terrain object를 복사하고 collision
+constraint용 SDF를 계산한다. NaN elevation은 최소 finite elevation으로 inpainting한다. Pre-run ordering 때문에
+새 map이 이미 시작된 solve가 아니라 다음 solve부터 region selection에 보일 수 있다.
+
+\texttt{modifyReferences()}는 pending contact splice를 mode schedule을 읽기 전에 적용한다. Schedule은
+$\{(\sigma_0,[t_0,t_1)),(\sigma_1,[t_1,t_2)),\ldots\}$를 제공하며 event time은 optimizer가 바꾸지 않는다.
+\texttt{ConvexRegionSelector}는 raw desired-state kinematics로 nominal foothold를 얻고 planar region에
+projection하여 safe polygon $\mathcal P_{\rm safe}$을 만든다. Nominal point는 region-selection seed이지 hard
+target이 아니다. 미래 stance에서
+\begin{equation}
+ A_{\mathcal P}\bm p_{\rm foot}(\bm x)+\bm b_{\mathcal P}\geq\bm0
+\end{equation}
+가 optimized foot을 polygon 안에 둔다. Swing planner의 nominal vertical reference는 robust window 진입
+전까지만 활성이다.
+
+\section{Phase에 따른 Constraint}
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{5.3cm}
+>{\raggedright\arraybackslash}p{5.7cm}}
+\toprule
+Phase & 활성 항 & 효과\\\midrule
+Stance & Zero velocity, friction, contact force, placement polygon & Foothold를 고정하고 body를 지지한다.\\
+Nominal swing & Zero force, swing normal velocity, foot SDF & Clearance를 유지하며 foot을 옮긴다.\\
+Robust swing & Zero force, boundary, velocity envelope, rate cost & Height-uncertainty band를 제어된 속도로 통과한다.\\
+Touchdown & Terminal boundary 후 zero velocity, friction, force & 도달 pose를 support foothold로 전환한다.\\
+\bottomrule
+\end{tabular}
+\caption{Phase별 항. 최적화 변수는 모든 phase에서 동일하다.}
+\end{table}
+Swing의 hard equality는 $\bm f_i=\bm0$, stance의 hard equality는
+$\bm v_{\rm foot,i}(\bm x,\bm u)=\bm0$이다.
+
+\section{Robust Window 생성}
+각 leg에서 horizon의 첫 미래 swing-to-stance event를 $t_b^i$로 두고
+\begin{equation}
+ t_a^i=t_b^i-T_{\rm robust},\qquad T_{\rm robust}=P\Delta t_{\rm MPC}
+\end{equation}
+로 시작을 정한다. 미래 touchdown이 없거나 horizon 밖이면 window를 만들지 않는다. $t_a$가 현재보다 이르면
+현재 시각으로 clamp하고 이미 지난 start boundary를 생략한다. Window는
+\begin{equation}
+ \mathcal W_i=\{t_a^i,t_b^i,\bm p_{\rm plane}^i,\bm n_i,d,d_{\rm frame},v_{\max},\Delta t_{\rm MPC}\}
+\end{equation}
+를 보관한다. \texttt{terrain\_source=convex\_region}이면 next-stance projection height를 사용하고 실패하면
+\texttt{terrain\_z\_M1} horizontal plane으로 fallback한다. 현재 normal은 $\bm n_i=\bm e_z$로 고정되어
+inclined plane의 실제 normal은 아직 guard에 반영되지 않는다.
+
+\section{Robust Guard와 OCP 항}
+Physical contact point와 guard는
+\begin{align}
+ \bm p_{\rm contact,i}(\bm x)&=\bm p_{\rm foot,i}(\bm x)-d_{\rm frame}\bm n_i,\\
+ g_i(\bm x)&=\bm n_i^\T(\bm p_{\rm foot,i}(\bm x)-\bm p_{\rm plane,i})-d_{\rm frame}
+\end{align}
+이다. $g=0$은 contact point가 perceived plane 위, $g>0$은 위쪽, $g<0$은 아래쪽을 뜻한다.
+
+\subsection{Boundary와 velocity 항}
+원하는 band traversal은
+\begin{equation}
+ g_i(\bm x(t_a^i))=+d,\qquad g_i(\bm x(t_b^i))=-d
+\end{equation}
+이며 hard equality가 아니라 endpoint 부근에
+\begin{equation}
+ J_{\rm boundary}=w_{\rm boundary}(g_i-g_{\rm target})^2,\qquad
+ g_{\rm target}\in\{+d,-d\}
+\end{equation}
+를 넣는다. $-d$ target은 실제 terrain 관통 명령이 아니라 uncertainty band의 가능한 모든 surface를 계획
+trajectory가 지나게 하는 장치이다. 실제 접촉은 band 내부에서 더 일찍 발생할 수 있다.
+
+Guard rate와 relaxed-barrier envelope는
+\begin{equation}
+ \dot g_i=\bm n_i^\T\bm v_{\rm foot,i},\qquad
+ -v_{\max}\leq\dot g_i\leq0
+\end{equation}
+이다. OCS2 $h\geq0$ 형식은 $h_{\rm approach}=-\dot g_i\geq0$,
+$h_{\rm speed}=\dot g_i+v_{\max}\geq0$이다. 추가 smoothing cost는
+\begin{equation}
+ J_{v,i}=\int_{t_a^i}^{t_b^i}w_v\dot g_i^2dt
+\end{equation}
+이다. Boundary는 band 완전 통과, barrier는 접근 방향과 maximum speed, $w_v$는 부드러움을 담당한다.
+
+\subsection{Consistency와 전체 robust cost}
+필요 평균 속도와 기본 조건은
+\begin{equation}
+ \bar v_{\rm required}=\frac{2d}{T_{\rm robust}},\qquad
+ T_{\rm robust}\geq\frac{2d}{v_{\max}}
+\end{equation}
+이다. 이를 위반하면 soft penalty를 지불하는 불완전하거나 급격한 descent가 생길 수 있다. Leg $i$의 항은
+\begin{align}
+ J_{\rm robust,i}={}&w_b(g_i(\bm x(t_a))-d)^2+w_b(g_i(\bm x(t_b))+d)^2\\
+ &+\int_{t_a}^{t_b}[w_v\dot g_i^2+\phi(-\dot g_i)+\phi(\dot g_i+v_{\max})]dt,
+\end{align}
+전체 cost는 $J=J_{\rm nominal}+\sum_{i=1}^4J_{\rm robust,i}$이다.
+
+\section{Robust Window 내부의 Constraint 교체}
+$t\in[t_a,t_b]$인 대상 leg에 대해서만 nominal normal-velocity constraint와 foot-SDF collision constraint를
+비활성화한다. 그렇지 않으면 nominal vertical swing/SDF clearance가 $g(t_b)=-d$와 충돌한다. 다만 nominal
+touchdown 전 zero-force constraint는 유지한다. Touchdown 이후에는 stance의 zero velocity, friction,
+contact-force 항이 이어받고 perceptive polygon이 미래 foothold를 selected region 안에 둔다.
+
+\section{SQP가 Foot Motion을 만드는 방식}
+OCS2는 $g,\dot g$를 직접 command하지 않고 kinematics를 선형화한다.
+\begin{align}
+ \bm p_{\rm foot}(\bm x+\delta\bm x)&\approx\bm p_{\rm foot}+P_x\delta\bm x,\\
+ \bm v_{\rm foot}(\bm x+\delta\bm x,\bm u+\delta\bm u)&\approx
+ \bm v_{\rm foot}+V_x\delta\bm x+V_u\delta\bm u,\\
+ g(\bm x+\delta\bm x)&\approx g+\bm n^{\T}P_x\delta\bm x,\\
+ \dot g(\bm x+\delta\bm x,\bm u+\delta\bm u)&\approx
+ \dot g+\bm n^{\T}V_x\delta\bm x+\bm n^{\T}V_u\delta\bm u.
+\end{align}
+SQP는 base pose, momentum, joint angle/velocity, stance force correction을 함께 선택하고 rollout 후 재선형화한다.
+수직 residual을 만족시키는 joint 변화가 수평 foot position도 바꿀 수 있으므로 robust height, safe polygon,
+body tracking, joint posture/effort, dynamics, stance-force feasibility를 동시에 절충한다.
+
+\section{최적값과 Foothold의 관계}
+독립적인 foothold 변수는 없으며
+\begin{equation}
+ \bm p_{\rm foothold,i}^*=FK_i(\bm q_b^*(t_{\rm td}),\bm q_j^*(t_{\rm td}))
+\end{equation}
+이다. 수평 위치는 주로 $(x_{\rm foot}^*,y_{\rm foot}^*)\in\mathcal P_{\rm safe}$가 제한한다.
+수직 위치는 robust window에서
+\begin{equation}
+ z_{\rm contact}(t_a)\approx z_{\rm plane}+d,\qquad
+ z_{\rm contact}(t_b)\approx z_{\rm plane}-d
+\end{equation}
+를 향한다. 주된 조정 변수는 $\bm q_j^*,\dot{\bm q}_j^*$이며 base pose도 tracking cost가 허용하는 만큼
+coupled change를 갖는다. Robust leg는 swing 중 force-free이고 다른 stance foot force가 body tracking을 보상한다.
+Touchdown 후 새 stance leg의 zero velocity가 도달 pose를 고정하고 contact force가 하중을 받는다.
+
+\clearpage
+\subsection{Parameter의 직접 효과}
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{>{\ttfamily\raggedright\arraybackslash}p{4.8cm}>{\raggedright\arraybackslash}p{3.0cm}
+>{\raggedright\arraybackslash}p{5.5cm}}
+\toprule
+Parameter & 역할 & 효과\\\midrule
+P & $T_{\rm robust}=P\Delta t$ & 클수록 일찍 시작해 평균 속도를 낮추지만 nominal swing을 더 사용한다.\\
+d & Band half-width & 클수록 uncertainty 범위와 필요한 수직 이동이 커진다.\\
+w\_boundary & Endpoint weight & 클수록 $+d/-d$를 강하게 추종하며 과도하면 급격한 descent가 된다.\\
+w\_v & $\dot g^2$ weight & 클수록 느린 motion을 선호하지만 endpoint 도달을 방해할 수 있다.\\
+v\_max & Downward speed bound & 작을수록 impact speed를 제한하지만 consistency 조건을 위반할 수 있다.\\
+approach\_barrier\_mu & Barrier scale & 두 soft velocity inequality의 강도를 정한다.\\
+approach\_barrier\_delta & Relaxation & Boundary 주변 violation penalty의 transition을 정한다.\\
+terrain\_source & Plane source & Flat fallback 또는 next-stance projection을 선택한다.\\
+foot\_frame\_offset & Frame correction & 잘못되면 planned frame height와 physical contact height에 bias가 생긴다.\\
+enable\_splice & Event switch & OCP가 아니라 measured-contact schedule modification을 제어한다.\\
+\bottomrule
+\end{tabular}
+\caption{Robust parameter가 planned foot motion에 미치는 영향.}
+\end{table}
+
+\section{현재 설정의 수치 예제}
+\begin{equation*}
+ \Delta t_{\rm MPC}=0.02\,\mathrm{s},\quad P=10,\quad d=0.05\,\mathrm m,\quad
+ v_{\max}=0.6\,\mathrm{m/s},\quad d_{\rm frame}=0.06\,\mathrm m.
+\end{equation*}
+따라서 $T_{\rm robust}=0.20$ s이고 $\bar v_{\rm required}=0.10/0.20=0.50$ m/s이다.
+$[-0.6,0]$ m/s envelope 안에 0.1 m/s margin이 있다. 높이 $z_p$인 plane에서
+\begin{align}
+ z_{\rm foot}(t_a)&=z_p+d_{\rm frame}+d=z_p+0.11\,\mathrm m,\\
+ z_{\rm foot}(t_b)&=z_p+d_{\rm frame}-d=z_p+0.01\,\mathrm m.
+\end{align}
+Physical contact point는 perceived surface 위 0.05 m에서 아래 0.05 m까지 계획된다. $t_b=1.00$ s이면
+0.80 s에 robust window가 시작되고, 0.80--1.00 s에 boundary/rate/envelope가 descent를 만들며, 1.00 s 이후
+stance zero velocity와 contact force가 foothold를 고정하고 하중을 받는다.
+
+\section{Measured Contact와 Schedule Splice}
+Event candidate는 $t\in[t_a,t_b]$, $c_{\rm measured}=1$, $c_{\rm scheduled}=0$이다. 첫 contact time을
+저장하고 조건이 5 tick 지속되면 그 최초 시각으로 splice request를 queue한다. \texttt{enable\_splice=true}이면
+다음 reference update에서 event time부터 해당 leg를 stance로 바꾼다. 다음 OCP에서 zero force는 꺼지고 zero
+velocity, friction, contact force가 켜진다. WBC flag를 직접 덮어쓰지 않고 수정된 schedule로 푼 새 policy의
+\texttt{planned\_mode}가 WBC로 간다. 현재 \texttt{enable\_splice=false}이므로 robust OCP 항만 활성이고
+contact event는 schedule을 바꾸지 않는다. Nominal touchdown 뒤 no-contact에 대한 별도 recovery도 없다.
+
+\section{MPC Policy 출력과 WBC}
+현재 observation에서 policy를 평가해 $\bm x^*(t),\bm u^*(t),\sigma^*(t)$를 얻는다. 각각 desired
+momentum/base/joint angle, desired contact force/joint velocity, WBC용 planned contact mode이다. WBC는 measured
+state와 결합해 acceleration, force realization, torque를 계산하며
+\begin{equation}
+ \bm q_{\rm des}=\bm q_j^*,\qquad\dot{\bm q}_{\rm des}=\dot{\bm q}_j^*,\qquad
+ \bm\tau_{\rm des}=\bm\tau_{\rm WBC}
+\end{equation}
+를 PD gain과 함께 보낸다. 즉 robust cost/constraint가 optimized joint trajectory를 바꾸고 WBC torque가 이를
+실제 foot motion으로 구현한다.
+
+\section{현재 Go2 Robust 설정}
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{lll}
+\toprule Parameter & 현재 값 & 의미\\\midrule
+\texttt{enabled} & \texttt{true} & Robust OCP 등록/활성\\
+\texttt{P} & 10 & Window 길이\\
+\texttt{d} & 0.05 m & Height uncertainty half-width\\
+\texttt{w\_boundary} & 200.0 & Boundary weight\\
+\texttt{w\_v} & 1.0 & Guard-rate weight\\
+\texttt{approach\_barrier\_mu} & 0.01 & Relaxed-barrier scale\\
+\texttt{approach\_barrier\_delta} & 0.001 & Relaxation transition\\
+\texttt{terrain\_source} & \texttt{convex\_region} & Next-stance projection 사용\\
+\texttt{terrain\_z\_M1} & 0.0 m & Flat fallback height\\
+\texttt{foot\_frame\_offset} & 0.06 m & Contact-point offset\\
+\texttt{v\_max} & 0.6 m/s & Maximum downward rate\\
+\texttt{enable\_splice} & \texttt{false} & Schedule splice 비활성\\
+\texttt{verbose\_log} & \texttt{true} & Cycle log 출력\\\bottomrule
+\end{tabular}
+\caption{현재 Go2 robust-phase parameter.}
+\end{table}
+\texttt{robustPhase.enabled}는 startup 전에 설정해야 한다. Runtime 변경은 constraint object를 동적으로
+추가/삭제하지 않는다. Perceptive interface도 활성화되어야 하며 MuJoCo terrain scene 선택만으로는 충분하지 않다.
+Timing-sensitive test에서는 \texttt{verbose\_log}를 끄는 것이 좋다.
+
+\section{Tuning과 검증}
+권장 순서는 (1) terrain error로 $d$ 선택, (2) swing interval 및 $P\Delta t\geq2d/v_{\max}$를 만족하도록
+$P$ 선택, (3) impact/actuator 조건으로 $v_{\max}$ 선택, (4) endpoint 도달까지만 $w_{\rm boundary}$ 증가,
+(5) $w_v$는 작게 유지, (6) 마지막에 barrier $\mu,\delta$ tuning, (7) splice를 별도로 검증하는 것이다.
+
+Leg별 $t_a,t_b$, plane height, $d$, optimized/measured foot height, guard $g$, measured/scheduled contact,
+planned mode, joint velocity, stance force, SQP metric, WBC torque transient를 확인한다. 정상 결과는 nominal swing
+뒤 $[+d,-d]$를 단조롭게 통과하는 descent이다. Low-side 미도달은 boundary 영향/시간 부족 또는 rate cost/kinematic
+limit 과다, terminal 급강하는 boundary 과다 또는 window 부족, 지속적인 speed violation은 $P,d,v_{\max}$의
+불일치 또는 barrier 부족을 의미한다.
+
+\section{구현 파일 대응}
+\begin{description}[style=nextline]
+ \item[\texttt{TargetManager.cpp/.h}] Command에서 two-knot raw state와 zero placeholder input을 만든다.
+ \item[\texttt{LeggedRobotQuadraticTrackingCost.h}] $\bm x_{\rm ref}$를 평가하고 mode별 weight-compensation
+ input을 $\bm u_{\rm ref}$로 사용한다.
+ \item[\texttt{common/utils.h}] \texttt{weightCompensatingInput()}이 $mg$를 stance foot에 균등 분배한다.
+ \item[\texttt{PlanarTerrainReceiver.cpp}] Terrain 동기화와 SDF 계산을 담당한다.
+ \item[\texttt{ConvexRegionSelector.cpp}] Nominal foothold, projection, safe polygon을 만든다.
+ \item[\texttt{PerceptiveLeggedReferenceManager.cpp}] Reference 수정, splice, swing, robust window를 갱신한다.
+ \item[\texttt{PerceptiveLeggedInterface.cpp}] Perceptive 항과 leg별 네 robust 항을 등록한다.
+ \item[\texttt{RobustWindowData.h}] Window time, plane, normal, $d,d_{\rm frame},v_{\max}$를 저장한다.
+ \item[\texttt{RobustGuardBoundaryConstraint.cpp}] Endpoint에서 $g-g_{\rm target}$을 계산한다.
+ \item[\texttt{RobustGuardApproachConstraint.cpp}] $-\dot g$ barrier와 rate cost를 계산한다.
+ \item[\texttt{RobustGuardVelocityLowerBoundConstraint.cpp}] $\dot g+v_{\max}$를 계산한다.
+ \item[\texttt{NormalVelocityConstraintCppAd.cpp}, \texttt{FootCollisionConstraint.cpp}] Robust window에서
+ 충돌하는 nominal vertical/SDF 항을 끈다.
+ \item[\texttt{StateOCS2.cpp}] Policy를 joint command와 WBC torque로 전달한다.
+\end{description}
+
+\section{현재 한계}
+\begin{enumerate}
+ \item Guard normal이 world $z$로 고정되어 inclined-region 접근은 아직 지원하지 않는다.
+ \item Horizon에서 leg별 첫 미래 touchdown만 robust window를 받는다.
+ \item Boundary와 velocity inequality는 soft라서 parameter 불일치를 violation으로 해소할 수 있다.
+ \item Contact timing은 prescribed이고 splice는 외부 event-driven schedule update이다.
+ \item Nominal $t_b$ 뒤 missed touchdown recovery가 없다.
+ \item Low-side target을 위해 foot SDF를 끄므로 robust 구간의 collision protection도 사라진다.
+ \item Splice가 꺼지면 실제 접촉 후에도 nominal touchdown까지 OCP는 해당 leg를 force-free로 볼 수 있다.
+\end{enumerate}
+
+\section{결론}
+Robust phase는 기존 perceptive centroidal OCP의 phase-selective extension이다. Perception은 안전한 landing
+region과 높이를 제공하고 schedule은 nominal touchdown time을 제공한다. Reference manager가 pre-touchdown
+window를 만들면 OCP가 마지막 nominal vertical swing을 soft boundary와 approach-rate 항으로 교체한다. SQP는
+같은 state/input으로 전체 horizon을 함께 최적화한다. Optimized base pose, joint angle, joint velocity가 forward
+kinematics를 통해 foothold를 만들고 polygon은 수평 위치, guard는 수직 접근을 제한한다. Touchdown 뒤 stance
+constraint가 그 pose를 support contact로 만들며 WBC가 joint command와 torque로 실현한다.
+\end{document}

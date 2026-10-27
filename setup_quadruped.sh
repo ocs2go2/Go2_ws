@@ -7,15 +7,19 @@
 echo "Setup quadruped_ros2_control environment (FastDDS, domain 1)"
 
 # 1) ROS2 base
-source /opt/ros/humble/setup.zsh
+source /opt/ros/humble/setup.bash
 
 # 2) unitree_ros2 built packages (unitree_go/hg/api messages)
-source "$HOME/GO2_ws/unitree_ros2/install/local_setup.zsh"
+source "$HOME/GO2_ws/unitree_ros2/install/local_setup.bash"
 
 # 3) quadruped_ros2_control + ocs2_ros2 built packages
-source "$HOME/GO2_ws/install/local_setup.zsh"
+source "$HOME/GO2_ws/install/local_setup.bash"
 
-# 4) DDS config — FastDDS for ROS2, domain 1 matching simulator
+# 4) Keep unitree_sdk2's CycloneDDS C and C++ libraries from being mixed with
+#    the ABI-incompatible copies provided by ROS Humble.
+export LD_LIBRARY_PATH="$HOME/GO2_ws/unitree_sdk2/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# 5) DDS config — FastDDS for ROS2, domain 1 matching simulator
 export ROS_DOMAIN_ID=1
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 unset CYCLONEDDS_URI

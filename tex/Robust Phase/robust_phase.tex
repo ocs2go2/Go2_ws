@@ -1,0 +1,1150 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\geometry{margin=2.35cm}
+\hypersetup{colorlinks=true,linkcolor=blue!55!black,urlcolor=blue!55!black}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\emergencystretch}{2em}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\T}{\mathsf{T}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+
+\title{OCS2 Legged Robot MPC:\\Final Robust Phase Integration and Execution Flow}
+\author{Implementation note for \texttt{ocs2\_quadruped\_controller}}
+\date{August 24, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document describes the final robust-phase implementation in the Go2 perceptive
+OCS2 controller. The robust phase is not a new solver, does not introduce an explicit
+foothold decision variable, and does not optimize contact time. It keeps the nominal
+centroidal-MPC state and input dimensions and changes the active costs and constraints
+during a short pre-touchdown interval. Perceptive terrain processing, nominal MPC, and
+whole-body control are summarized only as needed to explain the complete data flow.
+The main focus is the construction of each leg's robust window, the robust optimal
+control terms, phase-dependent constraint activation, the effect of the optimized
+state and input on the realized foothold, and the optional measured-contact schedule
+splice.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=============================================================================
+\section{Executive Summary}
+%=============================================================================
+
+The complete control path is
+\begin{equation*}
+\begin{array}{c}
+\text{elevation map and planar regions}\\
+\downarrow\\
+\text{perceptive terrain synchronization and convex-region selection}\\
+\downarrow\\
+\text{terrain-aware body reference, swing reference, and mode schedule}\\
+\downarrow\\
+\text{per-leg robust window }[t_a,t_b]\\
+\downarrow\\
+\text{one horizon-wide SQP solve for }\{\bm{x}_k,\bm{u}_k\}_{k=0}^{N}\\
+\downarrow\\
+\text{current policy sample }(\bm{x}^*,\bm{u}^*,\sigma^*)\\
+\downarrow\\
+\text{WBC and joint position, velocity, and torque commands}.
+\end{array}
+\end{equation*}
+
+The most important implementation facts are:
+\begin{enumerate}
+  \item The nominal and robust phases use exactly the same MPC decision variables.
+  \item All gait phases in the prediction horizon are optimized together. They are
+        not solved one phase at a time. The active constraints change with time and
+        contact mode.
+  \item The gait schedule supplies the nominal contact modes and event times. Contact
+        timing is not an SQP decision variable.
+  \item A foothold is not an independent optimization variable. It is the forward-
+        kinematics result of the optimized base pose and joint angles at touchdown.
+  \item The current robust guard uses \(\bm{n}=\bm{e}_z\). It therefore acts directly
+        on foot height and vertical approach speed, while the perceptive foothold
+        polygon primarily constrains the horizontal landing location.
+  \item The measured-contact splice is separate from the robust OCP. In the current
+        Go2 configuration the robust OCP is enabled but the splice is disabled.
+\end{enumerate}
+
+%=============================================================================
+\section{Nominal MPC Variables and Problem Structure}
+%=============================================================================
+
+\subsection{Decision variables}
+
+For the Go2 full-centroidal model, the node state is
+\begin{equation}
+ \bm{x}_k =
+ \begin{bmatrix}
+  \bm{h}_{G,k}/m \\
+  \bm{q}_{b,k} \\
+  \bm{q}_{j,k}
+ \end{bmatrix}
+ \in \R^{24},
+\end{equation}
+where the first six elements are normalized linear and angular centroidal momentum,
+the next six are base position and orientation, and the final twelve are leg-joint
+angles. The node input is
+\begin{equation}
+ \bm{u}_k =
+ \begin{bmatrix}
+  \bm{f}_{FL,k} \\
+  \bm{f}_{FR,k} \\
+  \bm{f}_{RL,k} \\
+  \bm{f}_{RR,k} \\
+  \dot{\bm{q}}_{j,k}
+ \end{bmatrix}
+ \in \R^{24}.
+\end{equation}
+The first twelve input components are three-dimensional contact forces, and the
+remaining twelve are joint velocities. Joint torque is not an MPC input; it is
+computed downstream by the whole-body controller.
+
+The robust phase adds no entries to \(\bm{x}_k\) or \(\bm{u}_k\). In particular,
+the following are parameters or derived quantities rather than decision variables:
+\begin{equation*}
+ p_{\mathrm{foothold}},\quad g,\quad \dot g,\quad t_a,\quad t_b,\quad
+ \bm{p}_{\mathrm{plane}},\quad d,\quad v_{\max}.
+\end{equation*}
+
+\subsection{Horizon-wide optimization}
+
+The nominal multiple-shooting problem has the form
+\begin{align}
+ \min_{\{\bm{x}_k,\bm{u}_k\}}
+ &\quad \Phi(\bm{x}_N)
+ + \sum_{k=0}^{N-1}
+ \ell(\bm{x}_k,\bm{u}_k,t_k)\Delta t, \\
+ \text{subject to}
+ &\quad \bm{x}_{k+1}=F_k(\bm{x}_k,\bm{u}_k), \\
+ &\quad \bm{c}_{\sigma_k}(\bm{x}_k,\bm{u}_k)=\bm{0}, \\
+ &\quad \bm{h}_{\sigma_k}(\bm{x}_k,\bm{u}_k)\geq\bm{0}.
+\end{align}
+Here \(\sigma_k\) is obtained from the prescribed mode schedule. The current Go2
+settings use a 2.0-s horizon, a 0.02-s SQP shooting interval, two SQP iterations per
+solve, and a desired MPC update rate of 10 Hz. Thus a solve contains approximately
+100 shooting intervals, including all stance, swing, and robust-window nodes in the
+horizon.
+
+The tracking part of the cost is approximately
+\begin{equation}
+ \ell_{\mathrm{track}}
+ = \frac{1}{2}\norm{\bm{x}-\bm{x}_{\mathrm{ref}}}_{Q}^{2}
+ + \frac{1}{2}\norm{\bm{u}-\bm{u}_{\mathrm{ref}}}_{R}^{2},
+\end{equation}
+with additional soft penalties for friction, collision avoidance, perceptive foot
+placement, and the robust guard. High base-pose weights tend to keep the body close
+to its reference, while joint-angle and joint-velocity changes provide most of the
+foot motion required by swing and robust constraints.
+
+%=============================================================================
+\section{Nominal Running Cost and Reference Generation}
+\label{sec:nominal-running-cost}
+%=============================================================================
+
+\subsection{Running-cost composition}
+
+In the current controller, the only term registered directly in the standard running
+cost collection is \texttt{baseTrackingCost}. At an intermediate time \(t\), it is
+\begin{equation}
+ \ell_{\mathrm{base}}(t,\bm{x},\bm{u})
+ =
+ \frac{1}{2}
+ \left(\bm{x}-\bm{x}_{\mathrm{ref}}(t)\right)^\T
+ Q
+ \left(\bm{x}-\bm{x}_{\mathrm{ref}}(t)\right)
+ +
+ \frac{1}{2}
+ \left(\bm{u}-\bm{u}_{\mathrm{ref}}(t)\right)^\T
+ R
+ \left(\bm{u}-\bm{u}_{\mathrm{ref}}(t)\right).
+\label{eq:nominal-running-cost}
+\end{equation}
+There is no state-input cross-weight matrix in this cost. The implementation supplies
+the deviations
+\begin{equation}
+ \delta\bm{x}=\bm{x}-\bm{x}_{\mathrm{ref}}(t),
+ \qquad
+ \delta\bm{u}=\bm{u}-\bm{u}_{\mathrm{ref}}(t)
+\end{equation}
+to OCS2's \texttt{QuadraticStateInputCost}. Its value, gradient, and Gauss-Newton
+quadratic model are therefore
+\begin{align}
+ \ell_{\mathrm{base}}
+ &=\frac{1}{2}\delta\bm{x}^\T Q\delta\bm{x}
+   +\frac{1}{2}\delta\bm{u}^\T R\delta\bm{u},\\
+ \ell_x&=Q\delta\bm{x},\qquad
+ \ell_u=R\delta\bm{u},\\
+ \ell_{xx}&=Q,\qquad
+ \ell_{uu}=R,\qquad
+ \ell_{ux}=0.
+\end{align}
+
+Other nominal terms enter the stage objective through soft-constraint wrappers rather
+than through \texttt{baseTrackingCost}:
+\begin{itemize}
+  \item the friction-cone relaxed barrier for each stance contact, unless the
+        hard-friction option is explicitly selected;
+  \item the self-collision soft penalty;
+  \item when perceptive options are enabled, the foothold-polygon, foot-SDF, and
+        optional body-SDF penalties.
+\end{itemize}
+Zero force, zero foot velocity, and nominal swing normal velocity are equality
+constraints and are not quadratic tracking costs. Robust boundary, rate, and barrier
+terms are added only in the robust configuration described later. The current
+\texttt{setupOptimalControlProblem()} does not register a separate terminal tracking
+cost; the reference-tracking term described here is a running state-input cost.
+
+\subsection{Construction of the weight matrices}
+
+The state matrix \(Q\) is loaded from the Go2 \texttt{task.info}. With the current
+configuration its diagonal blocks are
+\begin{align}
+ \operatorname{diag}(Q_{\mathrm{momentum}})
+ &= [15,\ 15,\ 100,\ 10,\ 30,\ 30],\\
+ \operatorname{diag}(Q_{\mathrm{base}})
+ &= [1000,\ 1000,\ 1500,\ 100,\ 300,\ 300],\\
+ \operatorname{diag}(Q_{\mathrm{joint}})
+ &= [5,\ 5,\ 2.5]\quad\text{repeated for four legs}.
+\end{align}
+Thus base position, especially base height, is tracked much more strongly than the
+nominal joint posture. This weighting encourages the leg joints to absorb much of the
+swing and robust-foot correction before the optimizer moves the body away from its
+reference.
+
+The input matrix is constructed in two steps. First, a task-space matrix
+\(R_{\mathrm{task}}\) is loaded from \texttt{task.info}. Its first twelve coordinates
+weight contact-force deviations. Its final twelve coordinates are configured as
+three-dimensional foot-velocity weights. A stacked foot Jacobian
+\begin{equation}
+ J_{bf}\in\R^{12\times12}
+\end{equation}
+is evaluated at the initial nominal configuration, using only the actuated-joint
+columns. The final joint-velocity block is then overwritten by
+\begin{equation}
+ R_{\dot q\dot q}
+ =J_{bf}^{\T}R_{\mathrm{foot\ velocity}}J_{bf}.
+\label{eq:input-weight-transform}
+\end{equation}
+The contact-force block remains the loaded task-space block. In the current file,
+\(R_{\mathrm{task}}\) has a global scale of \(10^{-3}\), force-coordinate entries of
+1, and foot-velocity-coordinate entries of 5000. Equation
+\eqref{eq:input-weight-transform} converts the desired task-space foot-motion penalty
+into a joint-velocity penalty compatible with the actual MPC input.
+
+\subsection{Command processing and target pose}
+
+\texttt{TargetManager} updates the target trajectory every controller cycle. The
+command source is either joystick input or a recent \texttt{/cmd\_vel} message. The
+configured values \texttt{targetDisplacementVelocity} and
+\texttt{targetRotationVelocity} scale joystick translation and yaw commands.
+
+Let \(\bm{v}_{\mathrm{cmd}}^B\) denote the three commanded translational components
+assembled by the manager and let \(\dot\psi_{\mathrm{cmd}}\) be the commanded yaw
+rate. The current base orientation transforms translation into the inertial frame:
+\begin{equation}
+ \bm{v}_{\mathrm{cmd}}^W
+ =R_{WB}(\bm{\theta}_{b,\mathrm{meas}})\bm{v}_{\mathrm{cmd}}^B.
+\end{equation}
+Using the configured horizon \(T_h=\texttt{mpc.timeHorizon}\), the target pose is
+\begin{align}
+ x_{\mathrm{goal}}&=x_{\mathrm{meas}}+v_{\mathrm{cmd},x}^W T_h,\\
+ y_{\mathrm{goal}}&=y_{\mathrm{meas}}+v_{\mathrm{cmd},y}^W T_h,\\
+ \psi_{\mathrm{goal}}&=\psi_{\mathrm{meas}}+\dot\psi_{\mathrm{cmd}}T_h,\\
+ \theta_{\mathrm{goal}}&=0,\qquad \phi_{\mathrm{goal}}=0.
+\end{align}
+
+Without a perceptive reference manager, target height is the configured
+\texttt{comHeight}. In the perceptive path, the target terrain height is sampled at
+\((x_{\mathrm{goal}},y_{\mathrm{goal}})\), giving approximately
+\begin{equation}
+ z_{\mathrm{goal}}
+ =z_{\mathrm{terrain}}(x_{\mathrm{goal}},y_{\mathrm{goal}})
+ +h_{\mathrm{COM}}.
+\end{equation}
+A down-step preview guard can temporarily retain the current terrain-relative height
+until the commanded path is sufficiently close to the lower step. If terrain data is
+unavailable, the measured current base height is retained.
+
+\subsection{Raw state reference \texorpdfstring{\(\bm{x}_{\mathrm{ref}}\)}{x-ref}}
+
+Two target knots are constructed at
+\begin{equation}
+ t_0=t_{\mathrm{observation}},\qquad
+ t_f=t_0+T_h.
+\end{equation}
+Before the commanded linear velocity is inserted, their layout is
+\begin{align}
+ \bm{x}_{0,\mathrm{raw}}
+ &=
+ \begin{bmatrix}
+  \bm{0}_6\\
+  \bm{q}_{b,\mathrm{meas}}\\
+  \bm{q}_{j,\mathrm{default}}
+ \end{bmatrix},&
+ \bm{x}_{f,\mathrm{raw}}
+ &=
+ \begin{bmatrix}
+  \bm{0}_6\\
+  \bm{q}_{b,\mathrm{goal}}\\
+  \bm{q}_{j,\mathrm{default}}
+ \end{bmatrix}.
+\end{align}
+The first three components of both knots are then replaced by
+\(\bm{v}_{\mathrm{cmd}}^W\). Since the first three normalized-momentum coordinates are
+the COM linear velocity in this model, the final knots are
+\begin{align}
+ \bm{x}_{0,\mathrm{ref}}
+ &=
+ \begin{bmatrix}
+  \bm{v}_{\mathrm{cmd}}^W\\
+  \bm{0}_3\\
+  \bm{q}_{b,\mathrm{meas}}\\
+  \bm{q}_{j,\mathrm{default}}
+ \end{bmatrix},&
+ \bm{x}_{f,\mathrm{ref}}
+ &=
+ \begin{bmatrix}
+  \bm{v}_{\mathrm{cmd}}^W\\
+  \bm{0}_3\\
+  \bm{q}_{b,\mathrm{goal}}\\
+  \bm{q}_{j,\mathrm{default}}
+ \end{bmatrix}.
+\label{eq:xref-knots}
+\end{align}
+
+\texttt{TargetTrajectories::getDesiredState(t)} linearly interpolates these knots:
+\begin{equation}
+ \bm{x}_{\mathrm{ref,raw}}(t)
+ =(1-\alpha)\bm{x}_{0,\mathrm{ref}}
+ +\alpha\bm{x}_{f,\mathrm{ref}},
+ \qquad
+ \alpha=\frac{t-t_0}{t_f-t_0},
+\end{equation}
+with zero-order extrapolation outside the two-knot interval. Consequently:
+\begin{itemize}
+  \item commanded COM linear velocity is constant across the reference interval;
+  \item normalized angular momentum is referenced to zero;
+  \item base position and orientation move linearly from measured pose to target pose;
+  \item joint angles remain at \(\bm{q}_{j,\mathrm{default}}\).
+\end{itemize}
+
+\subsection{Perceptive modification of the state reference}
+
+The perceptive reference manager first copies the raw target trajectory. The raw
+trajectory is used for nominal-foothold and planar-region selection so that terrain
+selection is based on the unmodified command path. It then samples 21 evenly spaced
+times over the current MPC horizon. At every sample it obtains the interpolated state
+and input reference and modifies the base-height and base-pitch components using:
+\begin{itemize}
+  \item the \texttt{smooth\_planar} terrain height;
+  \item a sampled terrain normal;
+  \item the height of the current support projections;
+  \item pitch and height blending;
+  \item per-node pitch and height rate limits;
+  \item the down-step early-descent guard.
+\end{itemize}
+The resulting terrain-aware samples replace the target trajectory supplied to the
+tracking cost. Therefore the actual state reference evaluated in
+\eqref{eq:nominal-running-cost} is
+\begin{equation}
+ \bm{x}_{\mathrm{ref}}(t)
+ =\operatorname{Interp}
+ \left(
+   \{\bm{x}_{\mathrm{terrain\ aware},j}\}_{j=0}^{20}
+ \right),
+\end{equation}
+not necessarily the original two-knot raw reference. In the current modifier, the
+principal changed coordinates are base \(z\) and pitch; commanded momentum, horizontal
+base path, yaw, and default joint reference are retained from the raw interpolation.
+
+\subsection{Phase-dependent input reference \texorpdfstring{\(\bm{u}_{\mathrm{ref}}\)}{u-ref}}
+
+\texttt{TargetManager} also creates a two-knot zero
+\texttt{inputTrajectory}. This array provides the correct input dimension and is
+carried through perceptive resampling, but it is deliberately not used by
+\texttt{LeggedRobotStateInputQuadraticCost}. Instead, the running cost generates
+\(\bm{u}_{\mathrm{ref}}(t)\) directly from the contact flags at each evaluation time.
+
+Let
+\begin{equation}
+ c_i(t)\in\{0,1\},\qquad
+ N_c(t)=\sum_{i=1}^{4}c_i(t)
+\end{equation}
+denote scheduled contact flags and the number of stance legs. The reference input is
+\begin{equation}
+ \bm{f}_{i,\mathrm{ref}}(t)
+ =
+ \begin{cases}
+ [0,\ 0,\ mg/N_c(t)]^\T,&c_i(t)=1,\ N_c(t)>0,\\
+ \bm{0},&c_i(t)=0,
+ \end{cases}
+\label{eq:uref-force}
+\end{equation}
+and
+\begin{equation}
+ \dot{\bm{q}}_{j,\mathrm{ref}}(t)=\bm{0}.
+\label{eq:uref-joint-rate}
+\end{equation}
+Thus \(\bm{u}_{\mathrm{ref}}\) is a static weight-compensation input: total robot weight
+\(mg\) is divided equally among scheduled stance feet, horizontal reference forces
+are zero, swing-foot reference forces are zero, and all reference joint velocities
+are zero. The optimizer is free to deviate from this reference when tracking the body,
+moving a swing foot, satisfying dynamics, or realizing a robust descent, but that
+deviation incurs the \(R\)-weighted cost.
+
+The input reference changes discontinuously with the mode schedule. In a diagonal
+two-leg stance, each stance foot receives \(mg/2\); in four-leg stance, each receives
+\(mg/4\). During a robust window the robust leg is still scheduled as swing, so its
+force reference remains zero and its zero-force equality is active. Its optimized
+joint velocity departs from the zero reference to satisfy the robust
+\(g,\dot g\) terms. At nominal touchdown, or after an enabled contact splice, the
+contact flags change and the weight-compensation reference is redistributed over the
+new stance set.
+
+\subsection{Reference-generation sequence in one control cycle}
+
+The final running-cost reference path can be summarized as
+\begin{equation*}
+\begin{array}{c}
+\text{joystick or \texttt{/cmd\_vel}}\\
+\downarrow\\
+\bm{v}_{\mathrm{cmd}}^W,\ \bm{q}_{b,\mathrm{goal}}\\
+\downarrow\\
+\text{two raw state knots and zero placeholder input knots}\\
+\downarrow\\
+\text{linear interpolation}\\
+\downarrow\\
+\text{perceptive 21-node base-height and pitch modification}\\
+\downarrow\\
+\bm{x}_{\mathrm{ref}}(t)\\[2mm]
+\text{mode schedule }\sigma(t)\\
+\downarrow\\
+\text{equal weight distribution over stance contacts}\\
+\downarrow\\
+\bm{u}_{\mathrm{ref}}(t).
+\end{array}
+\end{equation*}
+Both references are recomputed repeatedly in receding-horizon operation: command and
+measured pose update the target trajectory in the controller loop, while the MPC
+reference update applies the latest mode schedule and perceptive terrain information.
+
+%=============================================================================
+\section{Perceptive Reference Preparation}
+%=============================================================================
+
+\subsection{Terrain synchronization}
+
+When perceptive control is enabled, the controller subscribes to
+\path{/convex_plane_decomposition_ros/planar_terrain}. The received message
+contains a grid map and planar regions. At a solver synchronization point,
+\texttt{PlanarTerrainReceiver} copies the newest complete terrain object into shared
+storage and recomputes the signed-distance field used by collision constraints.
+NaN elevation cells are inpainted with the minimum finite elevation before the SDF
+is computed.
+
+The reference manager uses the last terrain object that has been safely synchronized.
+Because reference modification runs before synchronized modules in the current solver
+pre-run ordering, a newly received map can become visible to convex-region selection
+on the following MPC solve rather than the already-started solve.
+
+\subsection{Mode schedule and pending contact splice}
+
+At the start of \texttt{modifyReferences()}, pending measured-contact splice requests
+are applied before the mode schedule is read. This ordering ensures that, when splice
+is enabled, convex-region selection, swing planning, robust-window construction, and
+the next MPC solve all see the modified schedule in the same reference-update cycle.
+
+The schedule supplies a sequence
+\begin{equation}
+ \{(\sigma_0,[t_0,t_1)),(\sigma_1,[t_1,t_2)),\ldots\},
+\end{equation}
+where each \(\sigma_j\) is a four-leg contact flag. The optimizer does not alter these
+nominal event times.
+
+\subsection{Nominal foothold and convex region}
+
+For each future stance phase of each leg, \texttt{ConvexRegionSelector} computes a
+nominal foothold from the raw desired-state kinematics. The nominal point is projected
+onto a suitable planar terrain region, and a convex polygon is grown inside the
+region's admissible boundary. The result stores
+\begin{equation*}
+ \bm{p}_{\mathrm{nominal}},\quad
+ \bm{p}_{\mathrm{projection}},\quad
+ \mathcal{P}_{\mathrm{safe}},\quad
+ \text{selected planar region}.
+\end{equation*}
+
+The nominal foothold is primarily a seed for region selection. It is not a hard
+foothold target. During future stance, the state soft constraint
+\begin{equation}
+ A_{\mathcal{P}}\bm{p}_{\mathrm{foot}}(\bm{x})+\bm{b}_{\mathcal{P}}\geq\bm{0}
+\end{equation}
+keeps the optimized foot inside the selected polygon. The polygon is first shrunk by
+the configured inward boundary margin when that shrink remains feasible.
+
+\subsection{Terrain-aware body and swing references}
+
+The raw body target is modified using terrain height and sampled terrain slope. The
+current implementation blends and rate-limits base height and pitch, and avoids an
+early drop of the body when the support feet straddle different step heights. These
+operations affect foothold kinematics indirectly because world-frame foot position
+depends on both base pose and joint angles.
+
+The swing planner then constructs vertical swing references from the contact sequence,
+lift-off height, touchdown projection height, swing height, and configured lift-off
+and touchdown velocities. This nominal vertical reference remains active until a leg
+enters its robust window.
+
+%=============================================================================
+\section{Phase-Dependent Nominal Constraints}
+%=============================================================================
+
+The same variables \(\bm{x}_k,\bm{u}_k\) are used in every phase. Only the active
+constraint set changes. Table~\ref{tab:phase-constraints} summarizes the behavior.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.5cm}
+                >{\raggedright\arraybackslash}p{5.0cm}
+                >{\raggedright\arraybackslash}p{6.0cm}}
+\toprule
+Phase & Active terms for one leg & Main physical effect \\
+\midrule
+Stance & Zero foot velocity, friction cone, contact force, and perceptive placement polygon
+& Pins the realized foothold and lets the leg support and accelerate the body. \\
+Nominal swing & Zero contact force, nominal swing normal-velocity constraint, and SDF foot collision constraint
+& Lifts and transfers the foot while maintaining terrain clearance. \\
+Robust swing & Zero contact force, robust boundary cost, robust velocity envelope, and guard-rate cost
+& Replaces the final nominal vertical swing motion with a controlled traversal of the height-uncertainty band. \\
+Touchdown or stance & Robust terminal boundary near \(t_b\), followed by zero velocity, friction, placement, and contact-force terms
+& Converts the reached foot pose into a fixed support foothold and begins load transfer. \\
+\bottomrule
+\end{tabular}
+\caption{Phase-dependent terms. All rows use the same MPC decision variables.}
+\label{tab:phase-constraints}
+\end{table}
+
+During swing, the hard zero-force equality is
+\begin{equation}
+ \bm{f}_{i}=\bm{0}.
+\end{equation}
+During stance, the hard zero-velocity equality is
+\begin{equation}
+ \bm{v}_{\mathrm{foot},i}(\bm{x},\bm{u})=\bm{0},
+\end{equation}
+and the friction constraint limits tangential force relative to normal force. Therefore
+an optimized future foothold becomes kinematically stationary after touchdown, while
+the optimized contact force supports the desired centroidal motion.
+
+%=============================================================================
+\section{Robust Window Construction}
+%=============================================================================
+
+For every MPC reference update and every leg, the reference manager searches the
+current horizon for the first future swing-to-stance transition. Its event time is the
+nominal touchdown time \(t_b^i\). The robust-window start is
+\begin{equation}
+ t_a^i=t_b^i-T_{\mathrm{robust}},\qquad
+ T_{\mathrm{robust}}=P\Delta t_{\mathrm{MPC}}.
+\end{equation}
+
+A window is not created when no future touchdown exists in the horizon or when the
+identified touchdown lies beyond the final MPC time. If \(t_a^i\) is earlier than the
+current MPC start time, it is clamped to the current time and the start boundary is
+omitted. This prevents the solver from trying to impose a boundary condition at an
+already-past node.
+
+Each active per-leg window contains
+\begin{equation}
+ \mathcal{W}_i=
+ \{t_a^i,t_b^i,\bm{p}_{\mathrm{plane}}^i,\bm{n}_i,d,
+ d_{\mathrm{frame}},v_{\max},\Delta t_{\mathrm{MPC}}\}.
+\end{equation}
+
+With \texttt{terrain\_source=convex\_region}, the plane position is taken from the
+stance-side projection for the next touchdown phase. The stance-side phase-indexed
+projection is used deliberately because querying exactly at an event boundary can
+otherwise return the swing-side entry. If a valid projection is unavailable, the
+code falls back to a horizontal plane at \texttt{terrain\_z\_M1}.
+
+The current final implementation stores the projection position but fixes
+\begin{equation}
+ \bm{n}_i=\bm{e}_z.
+\end{equation}
+Consequently it is appropriate for horizontal floor and step surfaces. The actual
+normal of an inclined planar region is not yet inserted into the robust guard.
+
+%=============================================================================
+\section{Robust Guard and OCP Terms}
+%=============================================================================
+
+\subsection{Contact-point guard}
+
+Pinocchio returns the position of the URDF foot frame. The robust guard is defined on
+the physical contact point by subtracting a constant frame offset:
+\begin{align}
+ \bm{p}_{\mathrm{contact},i}(\bm{x})
+ &=\bm{p}_{\mathrm{foot},i}(\bm{x})-d_{\mathrm{frame}}\bm{n}_i,\\
+ g_i(\bm{x})
+ &=\bm{n}_i^\T
+   \left(\bm{p}_{\mathrm{foot},i}(\bm{x})-\bm{p}_{\mathrm{plane},i}\right)
+   -d_{\mathrm{frame}}.
+\end{align}
+Thus \(g_i=0\) means the physical contact point is on the perceived terrain plane;
+\(g_i>0\) means it is above the plane, and \(g_i<0\) means it is below the plane.
+The constant offset changes the residual but not its state Jacobian.
+
+With the present vertical normal,
+\begin{equation}
+ g_i=z_{\mathrm{foot},i}-z_{\mathrm{plane},i}-d_{\mathrm{frame}}.
+\end{equation}
+
+\subsection{Soft boundary targets}
+
+The intended traversal of a terrain-height uncertainty band is
+\begin{equation}
+ g_i(\bm{x}(t_a^i))=+d,\qquad
+ g_i(\bm{x}(t_b^i))=-d.
+\end{equation}
+These are not hard equalities. At shooting nodes within
+\(\Delta t_{\mathrm{MPC}}/2\) of \(t_a^i\) or \(t_b^i\), the implementation adds
+\begin{equation}
+ J_{\mathrm{boundary},i}
+ =w_{\mathrm{boundary}}
+  \left(g_i(\bm{x})-g_{\mathrm{target}}\right)^2,
+ \qquad g_{\mathrm{target}}\in\{+d,-d\}.
+\end{equation}
+OCS2's quadratic penalty is constructed with coefficient
+\(2w_{\mathrm{boundary}}\), giving the desired \(w_{\mathrm{boundary}}r^2\)
+cost after the penalty's one-half convention. When the start is clamped, only the
+\(-d\) terminal boundary is active.
+
+The negative terminal target does not mean that the physical robot should penetrate
+the terrain. It makes the planned swing pass through every possible contact surface in
+the uncertainty band. If the true surface is above the low edge, physical contact is
+expected to occur earlier inside the band and can trigger a stance splice.
+
+\subsection{Approach-rate envelope}
+
+The guard rate is
+\begin{equation}
+ \dot g_i(\bm{x},\bm{u})
+ =\bm{n}_i^\T\bm{v}_{\mathrm{foot},i}(\bm{x},\bm{u}).
+\end{equation}
+Across the entire robust window, two relaxed barrier penalties represent
+\begin{equation}
+ -v_{\max}\leq\dot g_i\leq0.
+\end{equation}
+The upper bound is passed to OCS2 in \(h\geq0\) form as
+\begin{equation}
+ h_{\mathrm{approach}}=-\dot g_i\geq0,
+\end{equation}
+which encourages monotonic motion toward the terrain. The lower bound is
+\begin{equation}
+ h_{\mathrm{speed}}=\dot g_i+v_{\max}\geq0,
+\end{equation}
+which limits the magnitude of downward velocity. Because both use a relaxed barrier,
+they strongly discourage rather than mathematically forbid violation.
+
+\subsection{Guard-rate running cost}
+
+The same scalar \(-\dot g_i\) is wrapped in a quadratic penalty to add
+\begin{equation}
+ J_{v,i}=\int_{t_a^i}^{t_b^i}w_v\dot g_i^2\,dt.
+\end{equation}
+The boundary term asks the foot to traverse the complete band, while this term asks it
+to do so with low normal speed. The velocity barriers are the direct impact-speed
+envelope; \(w_v\) is an additional smoothing trade-off.
+
+\subsection{Feasibility condition}
+
+Traversing from \(+d\) to \(-d\) requires a mean normal speed of
+\begin{equation}
+ \bar v_{\mathrm{required}}=\frac{2d}{T_{\mathrm{robust}}}.
+\end{equation}
+A basic consistency condition is therefore
+\begin{equation}
+ T_{\mathrm{robust}}\geq\frac{2d}{v_{\max}}.
+\end{equation}
+If this condition is violated, the boundary targets and velocity envelope cannot all
+be satisfied simultaneously, even before robot kinematic and dynamic limits are
+considered. Since all robust terms are soft, the solver may still return a solution,
+but it will pay boundary or barrier penalties and can exhibit an aggressive or
+incomplete descent.
+
+\subsection{Complete robust contribution}
+
+For a leg with a complete, unclamped window, the added contribution can be summarized
+as
+\begin{align}
+ J_{\mathrm{robust},i}={}&
+ w_b\left(g_i(\bm{x}(t_a))-d\right)^2
+ +w_b\left(g_i(\bm{x}(t_b))+d\right)^2 \\
+ &+\int_{t_a}^{t_b}
+ \left[
+   w_v\dot g_i^2
+   +\phi(-\dot g_i)
+   +\phi(\dot g_i+v_{\max})
+ \right]dt,
+\end{align}
+where \(\phi\) is the configured relaxed barrier penalty. The full problem is the
+nominal dynamics, tracking objective, mode-dependent constraints, perceptive soft
+constraints, and
+\begin{equation}
+ J=J_{\mathrm{nominal}}+\sum_{i=1}^{4}J_{\mathrm{robust},i}.
+\end{equation}
+
+%=============================================================================
+\section{Constraint Replacement Inside the Robust Window}
+%=============================================================================
+
+Adding the robust terms without changing the nominal swing constraints would create
+conflicting vertical objectives. Therefore, for the corresponding leg and only while
+\(t\in[t_a,t_b]\), the implementation disables:
+\begin{enumerate}
+  \item \textbf{Nominal normal-velocity constraint.} The nominal swing spline no
+        longer determines vertical foot motion; the robust guard does.
+  \item \textbf{Foot SDF collision constraint.} A positive-clearance SDF constraint
+        conflicts with the planned \(g(t_b)=-d\) low-side target.
+\end{enumerate}
+
+Other contact-mode constraints retain their normal scheduling:
+\begin{itemize}
+  \item The leg is still scheduled as swing before nominal touchdown, so its contact
+        force is constrained to zero.
+  \item Stance feet retain zero velocity, friction, and contact-force optimization.
+  \item At and after scheduled touchdown, the robust leg becomes stance, so zero
+        velocity and friction/contact-force terms take over.
+  \item The perceptive polygon constrains the future stance foothold in the selected
+        planar region.
+\end{itemize}
+
+%=============================================================================
+\section{How SQP Produces the Robust Foot Motion}
+%=============================================================================
+
+OCS2 does not directly command \(g\) or \(\dot g\). Pinocchio kinematics express them
+through the existing state and input. At each SQP iteration, the solver linearizes
+foot position and velocity around the current trajectory:
+\begin{align}
+ \bm{p}_{\mathrm{foot}}(\bm{x}+\delta\bm{x})
+ &\approx \bm{p}_{\mathrm{foot}}(\bm{x})
+ +P_x\delta\bm{x},\\
+ \bm{v}_{\mathrm{foot}}(\bm{x}+\delta\bm{x},\bm{u}+\delta\bm{u})
+ &\approx \bm{v}_{\mathrm{foot}}(\bm{x},\bm{u})
+ +V_x\delta\bm{x}+V_u\delta\bm{u}.
+\end{align}
+Consequently,
+\begin{align}
+ g(\bm{x}+\delta\bm{x})
+ &\approx g(\bm{x})+\bm{n}^\T P_x\delta\bm{x},\\
+ \dot g(\bm{x}+\delta\bm{x},\bm{u}+\delta\bm{u})
+ &\approx \dot g+\bm{n}^\T V_x\delta\bm{x}
+ +\bm{n}^\T V_u\delta\bm{u}.
+\end{align}
+
+The SQP subproblem chooses corrections to base pose, centroidal momentum, joint angles,
+joint velocities, and stance contact forces while respecting the linearized dynamics
+and active constraints. The solution is then rolled out and re-linearized. The
+current configuration performs two SQP iterations per MPC update.
+
+Although the robust residual is vertical in the current implementation, changing a
+leg's joint configuration can also change its horizontal foot position. The optimizer
+therefore resolves a coupled trade-off among robust height targets, safe foothold
+polygon, body tracking, nominal joint posture, joint-velocity effort, dynamics, and
+stance-force feasibility.
+
+%=============================================================================
+\section{How the Optimized Values Determine the Foothold}
+%=============================================================================
+
+\subsection{Implicit foothold definition}
+
+There is no variable named \(\bm{p}_{\mathrm{foothold}}\) in the OCP. For leg \(i\),
+the realized optimized foothold is
+\begin{equation}
+ \bm{p}_{\mathrm{foothold},i}^{*}
+ =FK_i\left(\bm{q}_{b}^{*}(t_{\mathrm{td}}),
+             \bm{q}_{j}^{*}(t_{\mathrm{td}})\right).
+\end{equation}
+State continuity makes the future stance constraint influence joint motion during the
+preceding swing, even though the placement polygon itself is active in stance.
+
+\subsection{Horizontal location}
+
+The robust guard currently has no direct horizontal component because
+\(\bm{n}=\bm{e}_z\). The principal direct influence on foothold \(x,y\) is the
+perceptive polygon:
+\begin{equation}
+ (x_{\mathrm{foot}}^*,y_{\mathrm{foot}}^*)\in\mathcal{P}_{\mathrm{safe}}.
+\end{equation}
+Within that admissible region, the exact point emerges from the tracking and effort
+trade-off. Robust motion can still shift \(x,y\) indirectly through shared joint and
+base kinematics.
+
+\subsection{Vertical location and approach speed}
+
+Before \(t_a\), the swing planner primarily shapes \(z\) motion. Inside the robust
+window, the guard boundary and velocity terms take over:
+\begin{equation}
+ z_{\mathrm{contact}}(t_a)\approx z_{\mathrm{plane}}+d,
+ \qquad
+ z_{\mathrm{contact}}(t_b)\approx z_{\mathrm{plane}}-d.
+\end{equation}
+The optimizer realizes this motion mainly through \(\bm{q}_j^*\) and
+\(\dot{\bm{q}}_j^*\), with smaller coupled changes to base pose when permitted by the
+tracking cost.
+
+\subsection{Role of contact forces}
+
+The robust leg remains force-free while scheduled as swing. The other stance feet may
+change their optimized forces to preserve body tracking while the swing leg moves.
+After touchdown, the new stance leg receives an optimized contact force subject to
+friction and dynamics, and its zero-velocity constraint holds the reached foothold.
+
+\clearpage
+\subsection{Effect of robust configuration parameters}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{>{\ttfamily\raggedright\arraybackslash}p{4.2cm}
+                >{\raggedright\arraybackslash}p{3.2cm}
+                >{\raggedright\arraybackslash}p{6.0cm}}
+\toprule
+Parameter & Direct mathematical role & Expected effect \\
+\midrule
+P & \(T_{\mathrm{robust}}=P\Delta t\) & Larger values start robust descent earlier and reduce required average speed, but consume more of the nominal swing interval. \\
+d & Boundary half-width & Larger values cover more height uncertainty but require a larger vertical traversal and a lower terminal target. \\
+w\_boundary & Endpoint residual weight & Larger values track \(+d/-d\) more firmly; excessive values can force pathological descent and dominate tracking trade-offs. \\
+w\_v & \(\dot g^2\) running-cost weight & Larger values prefer slower motion but can oppose completion of the boundary traversal. \\
+v\_max & Lower velocity bound & Smaller values limit impact speed more strongly but may violate \(T_{\mathrm{robust}}\geq2d/v_{\max}\). \\
+approach\_barrier\_mu & Barrier scale & Changes the strength of the two soft velocity inequalities. \\
+approach\_barrier\_delta & Relaxation transition & Changes how inequality violation is smoothly penalized near and beyond the boundary. \\
+terrain\_source & Plane-position source & Selects flat fallback height or the next stance projection height. \\
+foot\_frame\_offset & Contact-frame correction & A wrong value creates a systematic error between planned foot-frame height and physical contact height. \\
+enable\_splice & Event response switch & Does not change the robust OCP; it enables or disables measured-contact schedule modification. \\
+\bottomrule
+\end{tabular}
+\caption{Robust settings and their influence on the planned foot motion.}
+\end{table}
+
+%=============================================================================
+\section{Numerical Example with the Current Go2 Settings}
+%=============================================================================
+
+The current values are
+\begin{equation*}
+ \Delta t_{\mathrm{MPC}}=0.02\ \mathrm{s},\quad
+ P=10,\quad d=0.05\ \mathrm{m},\quad
+ v_{\max}=0.6\ \mathrm{m/s},\quad
+ d_{\mathrm{frame}}=0.06\ \mathrm{m}.
+\end{equation*}
+Therefore
+\begin{equation}
+ T_{\mathrm{robust}}=0.20\ \mathrm{s},\qquad
+ \bar v_{\mathrm{required}}=\frac{0.10}{0.20}=0.50\ \mathrm{m/s}.
+\end{equation}
+The required mean speed lies inside the configured
+\([-0.6,0]\ \mathrm{m/s}\) envelope, leaving a 0.1-m/s speed margin.
+
+For a horizontal perceived plane at height \(z_p\), the URDF foot-frame targets are
+\begin{align}
+ z_{\mathrm{foot}}(t_a)
+ &=z_p+d_{\mathrm{frame}}+d=z_p+0.11\ \mathrm{m},\\
+ z_{\mathrm{foot}}(t_b)
+ &=z_p+d_{\mathrm{frame}}-d=z_p+0.01\ \mathrm{m}.
+\end{align}
+Thus the foot frame traverses approximately 0.10 m over the robust window. The
+physical contact point traverses from 0.05 m above the perceived surface to 0.05 m
+below it.
+
+If nominal touchdown is \(t_b=1.00\ \mathrm{s}\), the phase timeline is:
+\begin{description}
+  \item[Before 0.80 s:] nominal swing-height reference and SDF collision avoidance;
+        swing-leg force is zero.
+  \item[At 0.80 s:] the \(+d\) boundary is applied and the nominal vertical swing and
+        foot-SDF constraints are disabled.
+  \item[From 0.80 to 1.00 s:] robust boundary, rate cost, and
+        \(-0.6\leq\dot g\leq0\) soft envelope shape the descent.
+  \item[At 1.00 s:] the \(-d\) boundary is applied near the nominal event and the
+        schedule changes the leg to stance.
+  \item[After 1.00 s:] zero foot velocity holds the reached pose, while friction and
+        contact-force optimization make the leg a support contact.
+\end{description}
+
+%=============================================================================
+\section{Measured Contact and Optional Schedule Splice}
+%=============================================================================
+
+The high-rate controller compares measured contact with scheduled contact for each
+leg. A robust-window event candidate is
+\begin{equation}
+ t\in[t_a,t_b],\qquad
+ c_{\mathrm{measured}}=1,\qquad
+ c_{\mathrm{scheduled}}=0.
+\end{equation}
+The first candidate time is retained. After the condition persists for five control
+ticks, a splice request is queued using that first-contact time rather than the later
+debounce-confirmation time.
+
+When \texttt{enable\_splice=true}, the request is applied at the beginning of the next
+reference modification. The affected leg becomes stance from the event time onward,
+and that stance flag is propagated through subsequent swing phases until the nominal
+gait reaches its natural touchdown. This changes the next OCP active set:
+\begin{equation*}
+ \text{zero force off},\qquad
+ \text{zero velocity on},\qquad
+ \text{friction/contact force on}.
+\end{equation*}
+The event does not directly overwrite WBC contact flags. The modified schedule is
+used to solve a new MPC policy, and that policy's \texttt{planned\_mode} is passed to
+WBC.
+
+If a contact event occurs less than \(2\Delta t_{\mathrm{MPC}}\) before the next
+nominal event, the current mode is replaced in place rather than inserting a very
+short phase. This numerical merge guard avoids poorly conditioned SQP and WBC
+transitions; it is an engineering addition rather than part of the robust OCP theory.
+
+In the current Go2 task file, \texttt{enable\_splice=false}. The robust boundary,
+velocity envelope, and rate cost remain active, while contact events do not modify the
+mode schedule. This is an ablation configuration intended to isolate the OCP-side
+effect from gait disruption caused by per-leg splice modes.
+
+The implementation intentionally has no separate late-to-swing splice for a missed
+touchdown after \(t_b\). If no physical contact exists at nominal touchdown, the
+scheduled stance model may become inconsistent with the real contact state; that
+out-of-band recovery case requires separate handling.
+
+%=============================================================================
+\section{MPC Policy Output and Whole-Body Control}
+%=============================================================================
+
+After SQP produces a time-indexed policy, the real-time controller evaluates it at the
+current measured observation and obtains
+\begin{equation}
+ \bm{x}^{*}(t),\qquad \bm{u}^{*}(t),\qquad \sigma^{*}(t).
+\end{equation}
+Their roles are:
+\begin{itemize}
+  \item \(\bm{x}^{*}\): desired centroidal momentum, base pose, and joint angles;
+  \item \(\bm{u}^{*}\): desired contact forces and joint velocities;
+  \item \(\sigma^{*}\): the planned contact mode used by WBC.
+\end{itemize}
+
+WBC combines these values with the measured rigid-body state and solves for
+whole-body accelerations, contact-force realization, and joint torque. The controller
+sends
+\begin{equation}
+ \bm{q}_{\mathrm{des}}=\bm{q}_{j}^{*},\qquad
+ \dot{\bm{q}}_{\mathrm{des}}=\dot{\bm{q}}_{j}^{*},\qquad
+ \bm{\tau}_{\mathrm{des}}=\bm{\tau}_{\mathrm{WBC}}
+\end{equation}
+together with the configured joint PD gains. Thus robust guard residuals affect the
+physical foot through optimized joint position and velocity, while WBC supplies the
+torque needed to track them under the active contact mode.
+
+%=============================================================================
+\section{Current Go2 Configuration}
+%=============================================================================
+
+The final configuration in the current \texttt{task.info} is summarized in
+Table~\ref{tab:current-settings}.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+Parameter & Current value & Meaning \\
+\midrule
+\texttt{enabled} & \texttt{true} & Register and activate robust OCP terms \\
+\texttt{P} & 10 & Robust-window length in shooting intervals \\
+\texttt{d} & 0.05 m & Terrain-height uncertainty half-width \\
+\texttt{w\_boundary} & 200.0 & Boundary residual weight \\
+\texttt{w\_v} & 1.0 & Guard-rate squared weight \\
+\texttt{approach\_barrier\_mu} & 0.01 & Relaxed-barrier scale \\
+\texttt{approach\_barrier\_delta} & 0.001 & Relaxed-barrier transition \\
+\texttt{terrain\_source} & \texttt{convex\_region} & Use next stance projection height \\
+\texttt{terrain\_z\_M1} & 0.0 m & Flat fallback height \\
+\texttt{foot\_frame\_offset} & 0.06 m & Foot-frame to physical-contact offset \\
+\texttt{v\_max} & 0.6 m/s & Maximum downward guard rate \\
+\texttt{enable\_splice} & \texttt{false} & Keep schedule splice disabled for ablation \\
+\texttt{verbose\_log} & \texttt{true} & Emit per-cycle robust-window logs \\
+\bottomrule
+\end{tabular}
+\caption{Current Go2 robust-phase parameters.}
+\label{tab:current-settings}
+\end{table}
+
+The robust OCP entries are conditionally constructed at controller startup. Therefore
+\texttt{robustPhase.enabled} must be set before the controller starts; changing it at
+runtime does not dynamically add or remove the constraint objects. Perceptive control
+must also be enabled so that \texttt{PerceptiveLeggedInterface} and its reference
+manager are instantiated. Selecting a MuJoCo terrain scene alone does not enable the
+perceptive or robust path.
+
+For hardware or timing-sensitive tests, \texttt{verbose\_log} should normally be
+disabled because it writes per-cycle \texttt{[robust\_phase]} lines to standard error.
+
+%=============================================================================
+\section{Tuning and Verification Guidance}
+%=============================================================================
+
+\subsection{Recommended tuning order}
+
+\begin{enumerate}
+  \item Choose \(d\) from the expected terrain-height error band.
+  \item Choose \(P\) so that \(P\Delta t\) fits inside the swing interval and satisfies
+        \(P\Delta t\geq2d/v_{\max}\) with additional kinematic margin.
+  \item Select \(v_{\max}\) from acceptable approach/impact speed and actuator
+        capability.
+  \item Increase \(w_{\mathrm{boundary}}\) only until endpoint traversal is reliable.
+        Excessive weight can dominate the nominal OCP and produce aggressive descent.
+  \item Keep \(w_v\) modest. A large value can fight the endpoint requirement rather
+        than improve impact behavior.
+  \item Tune barrier \(\mu\) and \(\delta\) after the geometric and timing parameters
+        are physically consistent.
+  \item Validate the OCP with splice disabled, then enable splice separately and check
+        mode transitions, three-leg stance intervals, SQP convergence, and WBC force
+        transients.
+\end{enumerate}
+
+\subsection{Signals to inspect}
+
+The verification logs and trial tools can be used to inspect, per leg:
+\begin{itemize}
+  \item active flag and robust bounds \(t_a,t_b\);
+  \item perceived plane height and uncertainty \(d\);
+  \item optimized and measured foot-frame height;
+  \item estimated contact-point guard \(g\);
+  \item measured contact and scheduled contact;
+  \item planned mode before and after an optional splice;
+  \item optimized joint velocity and stance contact forces;
+  \item SQP status, constraint metrics, and WBC torque/contact transients.
+\end{itemize}
+
+The principal expected signature is a nominal swing arc followed by a monotonic robust
+descent through the \([+d,-d]\) band. A failure to reach the low-side target indicates
+insufficient boundary influence, excessive rate cost, insufficient time, or kinematic
+limits. A sharp terminal descent indicates excessive boundary influence or too short
+a robust window. Persistent speed-envelope violation indicates an inconsistent choice
+of \(P,d,v_{\max}\) or insufficient barrier strength.
+
+%=============================================================================
+\section{Implementation Map}
+%=============================================================================
+
+\begin{description}[style=nextline]
+  \item[\texttt{TargetManager.cpp} and \texttt{TargetManager.h}]
+  Convert joystick or \texttt{/cmd\_vel} commands into two-knot raw target
+  trajectories containing commanded COM velocity, measured-to-goal base pose, default
+  joint posture, and zero placeholder input samples.
+
+  \item[\texttt{LeggedRobotQuadraticTrackingCost.h}]
+  Evaluates the interpolated, possibly terrain-modified state reference and replaces
+  the placeholder input reference with phase-dependent static weight compensation.
+
+  \item[\texttt{common/utils.h}]
+  Implements \texttt{weightCompensatingInput()}, which distributes \(mg\) equally
+  among scheduled stance feet and sets joint-velocity reference to zero.
+
+  \item[\texttt{CtrlComponent.cpp}]
+  Selects the perceptive interface, updates state and target information, compares
+  measured and scheduled contact, and queues robust contact events.
+
+  \item[\texttt{PlanarTerrainReceiver.cpp}]
+  Receives synchronized planar terrain and recomputes the SDF.
+
+  \item[\texttt{ConvexRegionSelector.cpp}]
+  Computes nominal footholds, selects stance-side planar projections, and creates
+  admissible convex foothold polygons.
+
+  \item[\texttt{PerceptiveLeggedReferenceManager.cpp}]
+  Applies pending splices, reads the mode schedule, modifies terrain-aware references,
+  updates swing trajectories, and constructs the first-touchdown robust window for
+  each leg.
+
+  \item[\texttt{PerceptiveLeggedInterface.cpp}]
+  Registers the perceptive placement/collision terms and four robust entries per leg:
+  boundary penalty, approach barrier, guard-rate quadratic cost, and lower-speed
+  barrier.
+
+  \item[\texttt{RobustWindowData.h}]
+  Stores \(t_a,t_b,\bm{p}_{\mathrm{plane}},\bm{n},d,d_{\mathrm{frame}},v_{\max}\),
+  timing tolerance, and phase indices.
+
+  \item[\texttt{RobustGuardBoundaryConstraint.cpp}]
+  Computes \(g-g_{\mathrm{target}}\) near the start and end shooting nodes.
+
+  \item[\texttt{RobustGuardApproachConstraint.cpp}]
+  Computes \(-\dot g\) for the monotonic-approach barrier and the quadratic rate cost.
+
+  \item[\texttt{RobustGuardVelocityLowerBoundConstraint.cpp}]
+  Computes \(\dot g+v_{\max}\) for the lower velocity bound.
+
+  \item[\texttt{NormalVelocityConstraintCppAd.cpp} and
+        \texttt{FootCollisionConstraint.cpp}]
+  Disable the conflicting nominal vertical and SDF terms inside the robust window.
+
+  \item[\texttt{StateOCS2.cpp}]
+  Evaluates the optimized policy and sends optimized joint position/velocity and WBC
+  torque commands to the hardware interfaces.
+\end{description}
+
+%=============================================================================
+\section{Known Limitations}
+%=============================================================================
+
+\begin{enumerate}
+  \item The guard normal is fixed to world \(z\), so inclined-region robust approach
+        is not yet implemented.
+  \item Only the first future touchdown per leg in the current horizon receives a
+        robust window.
+  \item Boundaries and velocity inequalities are soft; parameter inconsistency can be
+        resolved by violation rather than solver infeasibility.
+  \item Contact timing is prescribed, not optimized. Optional splice is an external
+        event-driven schedule update.
+  \item No missed-touchdown recovery is implemented for no-contact events after
+        nominal \(t_b\).
+  \item Disabling the foot SDF constraint is necessary for the low-side target but
+        removes its terrain-collision protection during the robust interval. The
+        robust band and selected plane must therefore be physically reasonable.
+  \item With splice disabled, simulation physics may make contact before the planned
+        mode becomes stance, while the OCP continues to model that leg as force-free
+        until nominal touchdown.
+\end{enumerate}
+
+%=============================================================================
+\section{Conclusion}
+%=============================================================================
+
+The final robust phase is a phase-selective extension of the existing perceptive
+centroidal OCP. Perception selects a safe planar landing region and supplies its
+height; the gait schedule supplies nominal touchdown timing; the reference manager
+constructs a per-leg pre-touchdown window; and the OCP replaces the final nominal
+vertical swing condition with soft boundary and approach-rate terms. The SQP solver
+uses the same state and input variables across all phases and jointly optimizes the
+entire horizon. Its optimized base pose, joint angles, and joint velocities determine
+the foot pose through forward kinematics, while the selected polygon constrains the
+horizontal foothold and the robust guard shapes vertical approach. At touchdown, the
+stance zero-velocity and force constraints convert that optimized foot pose into a
+support contact, and WBC realizes the policy with joint commands and torque.
+
+\end{document}

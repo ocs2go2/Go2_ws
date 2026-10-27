@@ -1,0 +1,373 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage{fontspec}
+\setmainfont{Noto Sans CJK KR}
+\setmonofont{DejaVu Sans Mono}
+\usepackage{amsmath,amssymb,bm,geometry,booktabs,array,enumitem,xcolor}
+\usepackage{hyperref,fancyhdr,lastpage}
+\geometry{top=2.10cm,bottom=2.10cm,left=2.15cm,right=2.15cm}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0.18em}
+\setlength{\emergencystretch}{2em}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{lightaccent}{HTML}{EAF2F8}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\T}{\mathsf{T}}
+\newcommand{\vect}[1]{\bm{#1}}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Perceptive Terrain-Aware MPC}
+\fancyhead[R]{\small Go2 OCS2 구현 기준}
+\fancyfoot[C]{\small \thepage\,/\,\pageref{LastPage}}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\textbf{Perceptive Terrain-Aware Reference 생성과\\Foothold Placement Constraint}}
+\author{Go2 OCS2 perceptive 실험 구현 정리}
+\date{2026년 9월 7일}
+
+\begin{document}
+\sloppy
+\maketitle
+
+\begin{abstract}
+본 문서는 Go2 OCS2 제어기의 perceptive 모듈이 지형 정보를 처리하여 몸체 및 스윙 궤적
+레퍼런스를 생성하고, 안전한 착지 영역을 MPC에 반영하는 과정을 구현 기준으로 정리한다.
+분석 대상은 \texttt{tools/perceptive\_dev\_v2/exp.sh}에서 실행되는 perceptive 조건이며,
+지형 및 착지 영역 선택, terrain-aware body reference, swing trajectory reference,
+foothold placement constraint의 네 단계에 초점을 둔다. Perceptive 모듈은 독립적인 foothold
+결정변수를 추가하지 않는다. 실제 착지점은 touchdown 시 최적 상태의 forward kinematics
+결과이며, perceptive 모듈은 reference와 admissible region을 제공하여 이를 간접적으로 결정한다.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{지형 정보 처리와 착지 영역 선택}
+
+제어기는 \texttt{/convex\_plane\_decomposition\_ros/planar\_terrain} 토픽을 통해
+elevation grid map과 planar region 집합을 수신한다. Terrain pipeline은 grid map을
+preprocessing한 뒤 sliding-window plane extraction, contour extraction, postprocessing을
+거쳐 planar region을 만든다. 따라서 perceptive 모듈이 직접 convex terrain segmentation을
+다시 수행하는 것은 아니며, 이미 분할된 planar region과 그 내부의 안전 경계
+(\texttt{boundaryWithInset})를 입력으로 사용한다. Grid map의 \texttt{elevation} layer는
+signed distance field 생성에 사용되고, \texttt{smooth\_planar} layer는 몸체 높이 및 지형
+기울기 계산에 사용된다. 각 planar region은 평면 좌표계와 world 좌표계 사이의 변환,
+평면 경계 polygon, hole을 포함할 수 있는 inset polygon 집합을 포함한다. 수신된 elevation에
+NaN이 존재하면 finite 값 중 최솟값으로 보간한 뒤, solver synchronization 시점에 최신 지형과
+SDF를 갱신한다.
+
+각 다리 $i$의 미래 stance 구간에 대해 raw desired state의 forward kinematics와 자세 보정항으로
+nominal foothold를 계산한다.
+\begin{equation}
+ \bar{\vect p}_{i}
+ =FK_i\!\left(\vect x_{\mathrm{ref,raw}}(t_{s,i})\right)-\Delta\vect p_{\mathrm{posture}},
+ \label{eq:nominal-foothold}
+\end{equation}
+여기서 $t_{s,i}$는 해당 stance 구간 초기에 선택되는 region-selection 시각이다. 구현에서는
+stance 시작 직후 최대 $0.05$~s 이내, 더 정확히는
+\begin{equation}
+ t_{s,i}=\min\!\left(t_{\mathrm{end},i},
+ t_{\mathrm{start},i}+\min(0.05,0.15T_{\mathrm{stance},i})\right)
+ \label{eq:stance-selection-time}
+\end{equation}
+를 사용한다. 자세 보정항 $\Delta\vect p_{\mathrm{posture}}$는 desired yaw와 pitch,
+그리고 고정 높이 $0.4$~m를 이용해 pitch에 따른 발 위치 bias를 제거하는 항이다. 코드에는
+속도 오차 feedback 항도 계산되어 있으나, 현재 반환식에서는 사용되지 않는다.
+
+식~\eqref{eq:nominal-foothold}로 얻은 점은 각 planar region의 평면 좌표계로 변환된다. 점이
+어떤 inset polygon 안에 있고 hole 내부가 아니면 그대로 seed가 되며, inset 밖에 있으면 가장
+가까운 inset 외곽선으로, hole 내부에 있으면 가장 가까운 hole 경계로 투영된다. 모든 region에
+대해 world-frame nominal point와 투영점 사이의 거리 제곱을 비교하고, 본 설정에서는 추가
+penalty를 0으로 두어 가장 가까운 region을 선택한다. 이때 얻은 투영점
+$\vect c_i\in\R^2$가 convex polygon growth의 seed가 된다.
+
+Convex polygon $\mathcal P_i$는 선택된 planar region의 \texttt{boundaryWithInset.boundary}
+내부에서 다음과 같이 생성된다. 먼저 seed $\vect c_i$에서 parent boundary와 hole까지의 최소
+거리 $d(\vect c_i,\partial\mathcal R)$를 구하고, 반지름
+$0.999d(\vect c_i,\partial\mathcal R)$의 regular 16-gon을 만든다. 이후 각 꼭짓점
+$\vect v_k$에 대해 중심에서 바깥쪽으로
+\begin{equation}
+ \vect v_k^{\mathrm{cand}}
+ =\vect c+\gamma(\vect v_k-\vect c),
+ \qquad \gamma=1.05
+ \label{eq:growth-candidate}
+\end{equation}
+만큼 이동한 후보점을 만든다. 후보 이동은 두 조건을 만족할 때만 받아들인다. 첫째, 이동 후
+해당 꼭짓점과 이웃 꼭짓점들로 구성되는 국소 polygon이 convex성을 유지해야 한다. 둘째, 새로
+생기는 두 edge가 parent boundary 또는 hole 경계와 교차하지 않아야 한다. 이동이 받아들여지면
+꼭짓점을 갱신하고 polygon 중심도 평균식으로 함께 갱신한다. 더 이상 움직일 수 없는 꼭짓점은
+blocked로 표시하며, 모든 꼭짓점이 blocked가 되거나 최대 1000회 반복에 도달하면 성장을
+종료한다.
+
+이 과정은 terrain 전체의 convex hull을 구하는 절차도, 최대 면적 convex subset을 푸는 최적화도
+아니다. Seed 주변에서 region 내부에 머무르는 convex 16-gon을 점진적으로 키우는 휴리스틱이다.
+따라서 seed 위치, parent region의 inset 및 hole 구조, 그리고 국소 교차 판정에 따라 결과
+polygon이 달라진다. 별도 시각화 노드에서 보이는 녹색 polygon은 이 growth 결과와 margin 처리
+후의 active half-space를 보여주는 것으로, SDF collision constraint나 swing trajectory 생성과는
+분리된 foot placement constraint의 기하만 나타낸다.
+
+Nominal foothold는 MPC가 반드시 추종해야 하는 고정 reference가 아니다. 이 값은 안전한
+planar region을 선택하고 convex admissible region을 생성하기 위한 seed로 사용된다. 별도의
+foothold 결정변수도 도입하지 않는다. 실제 최적 foothold는 touchdown 시점의 최적 base pose와
+joint configuration으로부터
+\begin{equation}
+ \vect p_{\mathrm{foothold},i}^{*}
+ =FK_i\!\left(
+   \vect q_b^{*}(t_{\mathrm{td},i}),
+   \vect q_j^{*}(t_{\mathrm{td},i})
+ \right)
+ \label{eq:optimized-foothold}
+\end{equation}
+로 결정된다. 따라서 perceptive 처리의 역할은 착지점을 직접 지정하는 것이 아니라, 지형에
+기초한 후보 영역과 높이를 제공하여 기존 centroidal MPC가 안전한 해를 선택하도록 하는 것이다.
+
+본 실험의 물리 지형은 높이 $0.20$~m의 첫 번째 박스와 높이 $0.10$~m의 두 번째 박스로
+구성된다. \texttt{exp.sh}는 물리 지형을 변경하지 않고 두 번째 박스의 perceived height에만
+$-0.03$~m 또는 $+0.03$~m offset을 적용한다. 이에 따라 제어기가 사용하는 두 번째 평면
+높이는 각각 $0.07$~m와 $0.13$~m가 되며, 이 값은 touchdown height, body reference 및
+foothold region의 평면 위치에 동시에 반영된다.
+
+\section{Terrain-Aware Body Reference 생성}
+
+명령 속도 $\vect v_{\mathrm{cmd}}$와 MPC horizon $T_h$로 수평 목표 위치와 yaw 목표를 만든다.
+\begin{align}
+ x_{\mathrm{goal}}&=x_{\mathrm{meas}}+v_{\mathrm{cmd},x}^{W}T_h,\\
+ y_{\mathrm{goal}}&=y_{\mathrm{meas}}+v_{\mathrm{cmd},y}^{W}T_h,\\
+ \psi_{\mathrm{goal}}&=\psi_{\mathrm{meas}}+\dot\psi_{\mathrm{cmd}}T_h.
+\end{align}
+본 실험의 전진 구간에서는 $\vect v_{\mathrm{cmd}}=[0.3,0,0]^\T$~m/s,
+$T_h=2.0$~s이므로 매 reference update에서 약 $0.6$~m 앞의 목표를 구성한다. 목표 몸체
+높이는 목표 수평 위치의 perceived terrain height와 nominal COM height의 합으로 설정한다.
+\begin{equation}
+ z_{\mathrm{goal}}
+ =z_{\mathrm{terrain}}(x_{\mathrm{goal}},y_{\mathrm{goal}})+h_{\mathrm{COM}},
+ \qquad h_{\mathrm{COM}}=0.35~\mathrm{m}.
+ \label{eq:goal-height}
+\end{equation}
+
+두 knot로 생성한 raw body trajectory는 perceptive reference manager에서 horizon 전체의 21개
+시점으로 다시 표본화된다. 각 표본 $(x,y)$에서 \texttt{smooth\_planar} height $h(x,y)$의
+중앙차분으로 지형 normal을 계산한다.
+\begin{equation}
+ \tilde{\vect n}=
+ \begin{bmatrix}
+ \dfrac{h(x-\Delta_s,y)-h(x+\Delta_s,y)}{2\Delta_s}\\[2mm]
+ \dfrac{h(x,y-\Delta_s)-h(x,y+\Delta_s)}{2\Delta_s}\\[1mm]
+ 1
+ \end{bmatrix},
+ \qquad
+ \vect n=\frac{\tilde{\vect n}}{\|\tilde{\vect n}\|},
+ \quad \Delta_s=0.30~\mathrm{m}.
+ \label{eq:terrain-normal}
+\end{equation}
+World-frame normal을 yaw에 따라 body frame으로 변환한 뒤 terrain pitch
+$\theta_{\mathrm{terrain}}$를 계산한다. 수정된 pitch reference는
+\begin{equation}
+ \theta_{\mathrm{ref}}
+ =\theta_{\mathrm{raw}}
+ +\alpha_\theta(\theta_{\mathrm{terrain}}-\theta_{\mathrm{raw}}),
+ \qquad \alpha_\theta=0.6
+ \label{eq:pitch-reference}
+\end{equation}
+으로 구성한다. 최종 pitch는 $\lvert\theta_{\mathrm{ref}}\rvert\le0.25$~rad로 제한하고,
+인접 reference node 사이의 변화량을 $0.06$~rad 이하로 제한한다.
+
+몸체 높이는 현재 stance 다리가 지지하는 planar projection의 높이를 이용하여 보정한다.
+앞다리와 뒷다리가 서로 다른 높이의 지형을 지지하는 경우에는 두 지지 높이 중 높은 값을
+anchor로 사용하여 몸체가 낮은 지형으로 조기에 하강하지 않도록 한다. 이를
+$z_{\mathrm{support}}$라 하면 후보 높이는
+\begin{equation}
+ z_{\mathrm{TA}}
+ =z_{\mathrm{support}}
+ +\frac{h_{\mathrm{COM}}}{\max(0.9,\cos\theta_{\mathrm{ref}})}
+ \label{eq:terrain-aware-height}
+\end{equation}
+로 계산된다. 최종 높이 reference에는 blending factor $\alpha_z=0.5$가 적용된다.
+\begin{equation}
+ z_{\mathrm{ref}}
+ =z_{\mathrm{raw}}+\alpha_z(z_{\mathrm{TA}}-z_{\mathrm{raw}}).
+\end{equation}
+또한 인접 node 사이의 높이 변화량을 $0.03$~m 이하로 제한하고, 높이 차가 $0.03$~m를
+초과하는 down-step에 대해서는 edge까지의 거리가 $0.08$~m 이내로 가까워질 때까지 하강
+reference의 적용을 지연한다. 이 과정에서 수평 위치, commanded momentum, yaw 및 nominal
+joint posture reference는 raw trajectory 값을 유지하며, 주로 body $z$와 pitch만 지형에
+맞게 수정된다.
+
+\section{Perceptive Swing Trajectory Reference}
+
+각 다리의 contact schedule로부터 swing 시작 시각 $t_{\mathrm{lo}}$와 touchdown 시각
+$t_{\mathrm{td}}$를 찾는다. 이전 stance의 planar projection height를 liftoff 높이
+$z_{\mathrm{lo}}$, 다음 stance의 projection height를 touchdown 높이 $z_{\mathrm{td}}$로
+사용한다. 짧은 swing에서 과도한 높이와 endpoint velocity가 발생하지 않도록 시간 scaling을
+\begin{equation}
+ s=\min\!\left(1,\frac{t_{\mathrm{td}}-t_{\mathrm{lo}}}{T_{\mathrm{scale}}}\right),
+ \qquad T_{\mathrm{scale}}=0.15~\mathrm{s}
+ \label{eq:swing-scale}
+\end{equation}
+로 정의한다.
+
+Swing trajectory를 구성하는 세 node는 다음과 같다.
+\begin{align}
+ \mathcal N_{\mathrm{lo}}
+ &=\left(t_{\mathrm{lo}},z_{\mathrm{lo}},s v_{\mathrm{lo}}\right),\\
+ \mathcal N_{\mathrm{mid}}
+ &=\left(\frac{t_{\mathrm{lo}}+t_{\mathrm{td}}}{2},z_{\mathrm{mid}},0\right),\\
+ \mathcal N_{\mathrm{td}}
+ &=\left(t_{\mathrm{td}},z_{\mathrm{td}},s v_{\mathrm{td}}\right),
+ \label{eq:swing-nodes}
+\end{align}
+여기서 중간 높이는
+\begin{equation}
+ z_{\mathrm{mid}}
+ =\max(z_{\mathrm{lo}},z_{\mathrm{td}})+s h_{\mathrm{swing}}
+ \label{eq:mid-height}
+\end{equation}
+로 계산한다. 본 실험의 파라미터는
+\begin{equation}
+ h_{\mathrm{swing}}=0.08~\mathrm{m},\qquad
+ v_{\mathrm{lo}}=0.05~\mathrm{m/s},\qquad
+ v_{\mathrm{td}}=-0.10~\mathrm{m/s}
+ \label{eq:swing-params}
+\end{equation}
+이다.
+
+전체 높이 reference $z_{\mathrm{sw}}(t)$는 liftoff--midpoint와 midpoint--touchdown 구간을
+각각 cubic Hermite spline으로 연결한 \texttt{SplineCpg}로 생성한다. 하나의 spline 구간에서
+$\tau=(t-t_0)/(t_1-t_0)$라 하면
+\begin{equation}
+ z(\tau)=h_{00}(\tau)z_0+h_{10}(\tau)\Delta t\,\dot z_0
+          +h_{01}(\tau)z_1+h_{11}(\tau)\Delta t\,\dot z_1,
+ \label{eq:hermite}
+\end{equation}
+여기서
+\begin{align*}
+ h_{00}&=2\tau^3-3\tau^2+1,&
+ h_{10}&=\tau^3-2\tau^2+\tau,\\
+ h_{01}&=-2\tau^3+3\tau^2,&
+ h_{11}&=\tau^3-\tau^2
+\end{align*}
+이다. 두 spline은 midpoint에서 같은 높이와 영 속도를 가지므로 위치와 속도가 연속이다.
+
+현재 실험에서는 \texttt{positionErrorGain}=0이므로 생성된 절대 높이
+$z_{\mathrm{sw}}(t)$를 직접 추종하는 위치 오차 항은 사용하지 않는다. 실제 MPC에 적용되는
+nominal swing equality는 spline의 시간 미분으로 얻은 수직 속도 reference이다.
+\begin{equation}
+ \vect e_z^\T\vect v_{\mathrm{foot},i}(\vect x,\vect u)
+ -\dot z_{\mathrm{sw},i}(t)=0.
+ \label{eq:normal-velocity}
+\end{equation}
+따라서 swing planner가 생성하는 $z_{\mathrm{sw}}$는 내부 궤적 표현이고, 본 설정에서 MPC를
+직접 구속하는 양은 $\dot z_{\mathrm{sw}}$이다. 별도의 수평 swing-foot trajectory reference는
+생성하지 않으며, 수평 착지 위치는 dynamics, tracking objective 및 다음 절의 foothold polygon
+constraint가 함께 결정한다.
+
+진행 중인 swing에 대해서는 최초 계산된 liftoff 및 touchdown 높이를 latch한다. 이에 따라
+MPC가 반복 갱신되더라도 같은 swing 안에서 terrain projection의 작은 변화가 spline endpoint를
+불연속적으로 이동시키지 않는다.
+
+\section{Foothold Placement Constraint}
+
+선택된 planar region의 convex polygon을 반공간 표현으로 나타내면
+\begin{equation}
+ \mathcal P_i=
+ \left\{\vect p\in\R^2\mid
+ A_{\mathcal P,i}\vect p+\vect b_{\mathcal P,i}\ge\vect0\right\}
+ \label{eq:polygon}
+\end{equation}
+이다. 각 행은 polygon의 한 변에 대응하며, 모든 inequality가 만족될 때 점이 polygon 내부에
+존재한다. Polygon은 terrain plane의 2차원 좌표계에서 생성되므로, world-frame foot position을
+plane frame으로 변환하고 평면 내 두 좌표만 선택한다. 이를 world-frame 계수로 정리하면
+foothold placement constraint는
+\begin{equation}
+ \vect h_{\mathrm{place},i}(\vect x)
+ =A_i\vect p_{\mathrm{foot},i}(\vect x)+\vect b_i\ge\vect0
+ \label{eq:placement-constraint}
+\end{equation}
+로 표현된다. 수평 step에서 식~\eqref{eq:placement-constraint}은 사실상 발의 world-frame
+$x,y$ 좌표만 제한하며, 수직 착지 높이를 직접 강제하지 않는다. Plane-to-world 변환을
+$\vect p_W=R_{WP}\vect p_P+\vect t_{WP}$, 평면 내 좌표 선택 행렬을
+$S=[I_2\;0]$로 쓰면 구현상 world-frame 계수는
+\begin{equation}
+ A_i=A_{\mathcal P,i}SR_{WP}^{\T},
+ \qquad
+ \vect b_i=\vect b_{\mathcal P,i}-A_{\mathcal P,i}SR_{WP}^{\T}\vect t_{WP}
+ \label{eq:world-halfspace}
+\end{equation}
+의 형태로 해석할 수 있다. 즉 polygon 자체는 평면 위의 2차원 convex set이고, solver에는
+world-frame foot position에 곱해지는 선형 inequality 계수로 전달된다. Foot position은 상태의
+비선형 forward kinematics이므로, ``convex polygon''이라는 표현은 foot 좌표 공간에서의
+admissible set이 convex라는 뜻이지 전체 MPC 문제가 전역적으로 convex가 된다는 뜻은 아니다.
+
+착지점이 region boundary에 지나치게 가까워지는 것을 방지하기 위해 각 polygon edge를
+$m_p=0.05$~m만큼 안쪽으로 이동한다. 원래 inequality의 $j$번째 행이
+$\vect a_j^\T\vect p+b_j\ge0$이면 축소된 상수항은
+\begin{equation}
+ b_j^{\mathrm{safe}}=b_j-m_p\|\vect a_j\|,
+ \qquad m_p=0.05~\mathrm{m}
+ \label{eq:polygon-shrink}
+\end{equation}
+이다. 축소 결과가 nominal projection을 포함하지 않으면 지나치게 작은 polygon으로 인한
+infeasibility를 방지하기 위해 원래 polygon으로 되돌린다. 구현에서는 edge normal의 norm이
+$10^{-9}$ 이하인 퇴화 edge가 있거나, 축소 후 seed point의 모든 slack이 $10^{-6}$보다 크다는
+조건을 만족하지 못하면 shrink를 실패로 간주한다. 이때 region 자체를 버리지는 않고 margin만
+적용하지 않은 원래 polygon을 사용한다. 유효한 planar region이 없거나 polygon 변환이 실패한
+경우에는 $A_i=0$, $\vect b_i=\vect1$인 항상 만족되는 fallback을 사용하여 해당 constraint를
+실질적으로 비활성화한다.
+
+Placement constraint는 초기 standing 이후의 scheduled stance 구간에서 활성화된다.
+초기 stance foot에는 적용하지 않아 이미 형성된 실제 접촉을 polygon 내부로 이동시키는
+비물리적 요구를 방지한다. 본 실험에서는 이 inequality를 hard constraint가 아니라
+Relaxed Barrier Penalty를 사용하는 soft constraint로 등록하며,
+\begin{equation}
+ \mu_{\mathrm{place}}=0.01,
+ \qquad
+ \delta_{\mathrm{place}}=10^{-4}
+ \end{equation}
+를 사용한다. 따라서 최적화기는 착지점을 안전 polygon 내부에 두도록 강하게 유도되지만,
+동역학 및 다른 접촉 조건과 동시에 만족하기 어려운 경우 제한된 위반이 가능하다.
+
+SQP 반복에서 foot kinematics를 현재 궤적 주위에서
+\begin{equation}
+ \vect p_{\mathrm{foot},i}(\vect x+\delta\vect x)
+ \approx
+ \vect p_{\mathrm{foot},i}(\vect x)
+ +P_{x,i}\delta\vect x
+\end{equation}
+로 선형화하면 placement constraint는
+\begin{equation}
+ \vect h_{\mathrm{place},i}(\vect x+\delta\vect x)
+ \approx
+ A_i\vect p_{\mathrm{foot},i}(\vect x)+\vect b_i
+ +A_iP_{x,i}\delta\vect x
+\end{equation}
+가 된다. 따라서 constraint Jacobian은
+\begin{equation}
+ \frac{\partial\vect h_{\mathrm{place},i}}{\partial\vect x}
+ =A_i\frac{\partial\vect p_{\mathrm{foot},i}}{\partial\vect x}
+ \end{equation}
+이며, SQP는 base pose와 joint configuration을 함께 조정하여 암시적으로 결정되는 foothold를
+안전 영역 내부로 이동시킨다.
+
+본 문서의 구현 해석은 주로
+\texttt{ConvexRegionSelector.cpp},
+\texttt{PerceptiveLeggedPrecomputation.cpp},
+\texttt{SegmentedPlaneProjection.cpp}, \texttt{ConvexRegionGrowing.cpp}에 대응된다. 앞의
+두 파일은 perceptive interface 구현이고, 뒤의 두 파일은
+\texttt{convex\_plane\_decomposition}의 projection 및 region-growing 구현이다.
+
+\vfill
+\begin{center}
+\colorbox{lightaccent}{%
+\parbox{0.92\textwidth}{\small
+\textbf{구현상 핵심:} perceptive 모듈은 수평 swing trajectory나 독립적인 foothold 변수를
+생성하지 않는다. 지형은 body $z$/pitch reference, swing의 liftoff/touchdown 높이와 수직 속도
+reference, 그리고 stance foothold의 admissible polygon으로 반영된다. 최종 착지점은 이 정보와
+centroidal dynamics, tracking objective 및 contact constraint를 동시에 만족하는 MPC 상태의
+forward kinematics 결과이다.}}
+\end{center}
+
+\end{document}
