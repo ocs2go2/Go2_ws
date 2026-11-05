@@ -43,6 +43,8 @@
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/interface/RobustContactSchedule.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/interface/RobustPhaseTiming.h
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/interface/SepticShrinkOptimizer.h
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/interface/SplineShrinkOptimizer.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/interface/StaticPlanarTerrain.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/interface/VisibleTerrain.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/perceptive/synchronize/PlanarTerrainReceiver.h
@@ -68,6 +70,8 @@
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/mujoco_perceptive_visualization.md
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller/environment/library_path.sh
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller/environment/library_path.dsv
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/lib/ocs2_quadruped_controller/spline_shrink_test
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/lib/ocs2_quadruped_controller/septic_shrink_test
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ament_index/resource_index/package_run_dependencies/ocs2_quadruped_controller
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ament_index/resource_index/parent_prefix_path/ocs2_quadruped_controller
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller/environment/ament_prefix_path.sh
