@@ -2,6 +2,7 @@
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/FSM/StateOCS2.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/control/CtrlComponent.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/control/GaitManager.h
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/control/PitchDiagnostics.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/control/TargetManager.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/estimator/FromOdomTopic.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/estimator/GroundTruth.h
@@ -62,12 +63,14 @@
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//config/foot_placement_constraint_demo.rviz
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//config/visualize_ocs2.rviz
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/__pycache__/mujoco.launch.cpython-310.pyc
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/__pycache__/real.launch.cpython-310.pyc
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/elevation_mapping.launch.py
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/foot_placement_constraint_demo.launch.py
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/foot_placement_constraint_demo.md
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/gazebo.launch.py
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/mujoco.launch.py
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/mujoco_perceptive_visualization.md
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller//launch/real.launch.py
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller/environment/library_path.sh
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/share/ocs2_quadruped_controller/environment/library_path.dsv
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/lib/ocs2_quadruped_controller/spline_shrink_test

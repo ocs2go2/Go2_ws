@@ -8,6 +8,7 @@ src/
 # Experiment data
 bags/
 dumps/
+real_logs/
 
 # Other 
 contact_timing_uncertainty/
