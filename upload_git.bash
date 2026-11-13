@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Usage: bash upload_git.bash "Commit message"
+# Usage: bash upload_git.bash
+# Prompts for a separate commit message for each repository with changes.
 # Commits all non-ignored changes, then pushes each repository to org/main.
 set -euo pipefail
 export GIT_PAGER=cat
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-message="${1:-Update controller and experiment settings}"
 
 repos=(
   ocs2_ros2/submodules/plane_segmentation_ros2
@@ -42,6 +42,17 @@ for repo in "${repos[@]}"; do
 
   if ! git -C "$repo" diff --cached --quiet; then
     git -C "$repo" diff --cached --stat
+    while true; do
+      printf '[%s] 커밋 메시지를 입력하세요: ' "$repo"
+      if ! IFS= read -r message; then
+        printf '\n입력이 종료되어 업로드를 중단합니다.\n' >&2
+        exit 1
+      fi
+      if [[ "$message" =~ [^[:space:]] ]]; then
+        break
+      fi
+      printf '커밋 메시지는 비워둘 수 없습니다.\n' >&2
+    done
     git -C "$repo" commit -m "$message"
   fi
 
