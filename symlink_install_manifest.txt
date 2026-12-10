@@ -54,6 +54,7 @@
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/wbc/FootPlacementMode.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/wbc/HierarchicalWbc.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/wbc/HoQp.h
+/home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/wbc/MeasuredContactOverride.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/wbc/Task.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/wbc/WbcBase.h
 /home/tony/GO2_ws/install/ocs2_quadruped_controller/include/ocs2_quadruped_controller/ocs2_quadruped_controller/wbc/WeightedWbc.h
