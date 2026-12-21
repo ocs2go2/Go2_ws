@@ -1,13 +1,177 @@
-### 1. Workspace Setup
+# Go2 OCS2 보행 플랫폼
+
+Unitree Go2를 OCS2 MPC와 WBC(whole-body control)로 걷게 하는 ROS 2 Humble 작업 공간입니다.
+같은 제어기로 MuJoCo 시뮬레이션과 실물 로봇을 돌립니다. 모드는 두 가지입니다.
+
+- **blind**: 지형 정보 없이 걷습니다.
+- **perceptive**: L1 LiDAR로 만든 지형 지도를 보고 발 디딜 곳을 고릅니다.
+
+이 `main`은 **2026-12-17 실물 상태**입니다(태그 `platform-20261217`).
+연구 중인 기능은 `exp/*` 브랜치에 있고, `main`에는 실물에서 확인한 상태만 올립니다.
+
+## 구성
+
+| 폴더 | 내용 |
+|---|---|
+| `quadruped_ros2_control/` | 제어기 `ocs2_quadruped_controller`, Go2 모델과 설정(실물 프로필 `config/real`), MuJoCo·실물 하드웨어 플러그인, 키보드·리모컨 입력, 실험 스크립트 |
+| `ocs2_ros2/` | OCS2. MPC 풀이기와 평면 분할(`plane_segmentation_ros2`) 포함 |
+| `unitree_sdk2/` | Unitree 저수준 SDK. 하드웨어 플러그인이 씁니다 |
+| `unitree_ros2/` | Unitree 메시지(`unitree_go`, `unitree_hg`, `unitree_api`) |
+| `unitree_mujoco/` | MuJoCo 시뮬레이터. 통신 지연 모델과 실험 장면 포함 |
+| `elevation_mapping_cupy/`, `ros2_numpy/` | 지형 지도(upstream 그대로). perceptive 실물에만 필요합니다 |
+| `tex/` | 정리 문서: OCS2 MPC 수식, Robust Phase 흐름, perceptive 기준 궤적과 발 디딤 제약 |
+| `setupguide.md` | 시뮬레이션 환경 상세 안내(DDS 라이브러리 충돌, 해결한 문제들) |
+
+## 받기
 
 ```bash
-mkdir -p ~/GO2_ws/src
-cd ~/GO2_ws/src
-
-ln -s ../ocs2_ros2 
-ln -s ../quadruped_ros2_control
+git clone --recurse-submodules https://github.com/ocs2go2/Go2_ws.git ~/GO2_ws
 ```
 
-#todo
-1. clean up all commit, code
-2. make launch file for fall down scenario (w/wo robust phase)
+- 위치는 반드시 `~/GO2_ws`입니다. 하드웨어 플러그인의 CMakeLists와 `mujoco.launch.py`가 이 경로를 씁니다.
+  다른 곳에 받았다면 `ln -s <받은 위치> ~/GO2_ws`로 연결합니다.
+- 모든 저장소가 비공개입니다. GitHub `ocs2go2` 조직의 읽기 권한이 필요합니다.
+- 이미 받은 작업 공간은 `git submodule update --init --recursive`로 하위 저장소를 맞춥니다.
+
+## 빌드
+
+Ubuntu 22.04, ROS 2 Humble 기준이며 처음 한 번 순서대로 합니다.
+아래 명령은 연구 PC의 빌드 기록에서 옮긴 것이고, 빈 PC에서 처음부터 다시 시험하지는 않았습니다.
+막히면 `setupguide.md`의 "해결한 문제들"을 먼저 보세요.
+
+**1. unitree_sdk2** (저장소 안에 설치)
+
+```bash
+cd ~/GO2_ws/unitree_sdk2
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/GO2_ws/unitree_sdk2/install
+cmake --build build -j2 && cmake --install build
+```
+
+**2. Unitree 메시지**
+
+```bash
+cd ~/GO2_ws/unitree_ros2
+source /opt/ros/humble/setup.bash
+colcon build --base-paths cyclonedds_ws/src/unitree
+```
+
+**3. MuJoCo 시뮬레이터**
+
+MuJoCo 3.3.6을 `~/.mujoco/mujoco-3.3.6`에 풉니다. 저장소의 `simulate/mujoco` 링크는 연구실 PC 경로를 가리키므로 자기 경로로 바꿉니다(이 변경은 커밋하지 않습니다).
+필요한 apt 패키지는 `unitree_mujoco/readme.md`에 있습니다.
+
+```bash
+ln -sfn ~/.mujoco/mujoco-3.3.6 ~/GO2_ws/unitree_mujoco/simulate/mujoco
+cd ~/GO2_ws/unitree_mujoco/simulate
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j2
+```
+
+**4. 제어기**
+
+```bash
+cd ~/GO2_ws
+source /opt/ros/humble/setup.bash
+source unitree_ros2/install/local_setup.bash
+rosdep install --from-paths ocs2_ros2 quadruped_ros2_control --ignore-src -r -y \
+  --skip-keys "gz_plugin_vendor gz_sim_vendor"
+CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 colcon build --symlink-install \
+  --base-paths ocs2_ros2 quadruped_ros2_control --parallel-workers 1 \
+  --packages-up-to ocs2_quadruped_controller hardware_unitree_mujoco go2_description \
+    keyboard_input unitree_joystick_input
+```
+
+- `--base-paths`를 빼면 `elevation_mapping_cupy` 안의 평면 분할 복사본이 먼저 잡혀 빌드가 실패합니다.
+- 병렬 수를 2로 묶습니다. 메모리 16 GB PC에서 제한 없이 빌드하면 메모리가 부족해 다른 프로그램까지 종료됩니다.
+
+**5. 지형 지도** (perceptive 실물에만)
+
+pip(`--user`)로 `cupy-cuda12x` 13.6, `torch` 2.14+cu126, `simple-parsing`, `numpy==1.23.5`를 설치합니다.
+numpy 버전을 고정하는 이유는 지형 지도 README에 있습니다.
+
+```bash
+cd ~/GO2_ws
+CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --symlink-install --parallel-workers 1 \
+  --base-paths elevation_mapping_cupy/elevation_mapping_cupy elevation_mapping_cupy/elevation_map_msgs \
+    elevation_mapping_cupy/sensor_processing/semantic_sensor ros2_numpy
+```
+
+**6. 실물 계획 모델의 CppAD 캐시** (실물 PC에서 한 번)
+
+실물 프로필은 별도 모델(`go2_m16p20_dx+08mm.urdf`)을 쓰며, 그 캐시가 없으면 `real.launch.py`가 시작하지 않습니다.
+
+```bash
+source ~/GO2_ws/setup_quadruped.sh
+D=$(ros2 pkg prefix go2_description)/share/go2_description
+ros2 run ocs2_quadruped_controller planning_model_prebuild $D/config/real/ocs2 $D/urdf/go2_m16p20_dx+08mm.urdf
+ros2 run ocs2_quadruped_controller planning_model_prebuild --perceptive $D/config/real/ocs2 $D/urdf/go2_m16p20_dx+08mm.urdf
+```
+
+두 번째 줄은 perceptive용이며 약 80초 걸립니다. 캐시가 없으면 `real.launch.py`가 필요한 명령을 그대로 출력하고 멈춥니다.
+
+## 실행
+
+키보드(`keyboard_input`): **2** 고정 자세로 서기 → 자세가 가라앉으면 **4** OCS2 진입, **1** passive(엎드림).
+
+### 시뮬레이션
+
+실물 설정을 그대로 MuJoCo에서 돌립니다. 이 PC 안에서만 통신합니다(ROS domain 42, `lo`).
+
+```bash
+# 터미널 1
+cd ~/GO2_ws && source quadruped_ros2_control/scripts/setup_real_sim.bash
+ros2 launch ocs2_quadruped_controller real.launch.py backend:=mujoco
+# 터미널 2
+cd ~/GO2_ws && source quadruped_ros2_control/scripts/setup_real_sim.bash
+ros2 run keyboard_input keyboard_input
+```
+
+기존 시뮬레이션 프로필(`mujoco.launch.py`)과 3-터미널 실행은 `setupguide.md`에 있습니다.
+
+### 실물
+
+PC를 유선(`enp52s0`)으로 로봇에 연결합니다. PC 주소는 `192.168.123.99/24`, 로봇은 `192.168.123.161`입니다.
+
+```bash
+cd ~/GO2_ws
+source quadruped_ros2_control/scripts/prepare_real.bash      # 네트워크 설정 + 공식 보행 모드 해제 (sudo)
+python3 quadruped_ros2_control/scripts/go2_rc_launcher.py    # Unitree 리모컨으로 시작·정지
+```
+
+- `prepare_real.bash`는 공식 보행 모드를 해제하므로 로봇이 지지를 잃을 수 있습니다. 로봇을 받치거나 엎드린 상태에서 실행합니다.
+- 리모컨: **START 2초** 시작/정지, **SELECT 2초** blind ↔ perceptive, **SELECT 또는 B** passive, **L2+A** 서기, **L2+Y** OCS2 진입.
+  나머지 조합과 속도 규칙은 리모컨 README에 있습니다.
+- 키보드로 직접 띄우려면 `ros2 launch ocs2_quadruped_controller real.launch.py network_interface:=enp52s0`(perceptive는 `perceptive:=true`, 지형 지도는 따로 띄움)를 씁니다.
+- 실행마다 `real_logs/<시각>/`에 기록이 남습니다(bag, `wbc_samples.csv`, `sdk_lowstate.csv` 등).
+- contact band 프로필은 perceptive 실행에 `--real-arg real_config_directory:=$HOME/GO2_ws/quadruped_ros2_control/experiments/real_go2/contact_band/profile`을 붙입니다.
+
+## 실물에서 알아둘 것
+
+- 실물 계획 모델은 연구실 Go2를 직접 재서 맞춘 것입니다(16.2 kg, 무게중심이 기본 URDF보다 8 mm 앞). 다른 개체는 `experiments/real_go2/com_fit`으로 다시 확인합니다.
+- **contact band 프로필**(늦은 접지 탐색, 접지 시간 band)은 MuJoCo 리허설만 거쳤고 실물 비교는 아직입니다.
+  이 프로필의 접촉 판정 힘은 18 N입니다. 발 센서가 공중에서도 13–15 N을 읽기 때문입니다. 시뮬레이션 실험의 5 N을 실물에 쓰면 안 됩니다. 늦은 접지 탐색 속도는 0.4 m/s입니다.
+- 지형 지도의 평면 분할은 상자 모서리 양쪽에서 약 10 cm 안쪽에서 끝납니다(2026-12-21 실물 기록 측정). 폭 12 cm 안팎의 좁은 디딤돌은 디딜 평면이 남지 않습니다.
+- perceptive 실행은 제어 PC 성능에 민감합니다. PC가 저전력 모드거나 과열되면 MPC가 느려져 명령이 끊깁니다. 전원 모드를 성능 쪽에 두세요.
+- 실물 제어 중에는 같은 PC에서 시뮬레이션 실험 스크립트를 돌리지 마세요. 정리 단계가 프로세스 이름으로 `ros2_control_node`까지 종료합니다.
+
+## 문서
+
+| 무엇 | 어디 |
+|---|---|
+| 실물 프로필, 진단 기록, 워치독 | `quadruped_ros2_control/descriptions/unitree/go2_description/config/real/README.md` |
+| 리모컨 조작 | `quadruped_ros2_control/commands/unitree_joystick_input/README.md` |
+| 지형 지도(L1 LiDAR, elevation_mapping_cupy) | `quadruped_ros2_control/experiments/real_go2/terrain_mapping/README.md` |
+| contact band 프로필 | `quadruped_ros2_control/experiments/real_go2/contact_band/make_profile.py` |
+| 시뮬레이션 실험 | `quadruped_ros2_control/experiments/README.md` |
+| 시뮬레이션 환경, DDS 문제 해결 | `setupguide.md` |
+
+## 버전과 브랜치
+
+| 이름 | 내용 |
+|---|---|
+| `main`, 태그 `platform-20261217` | 12-17 실물 상태 + 문서 정리(이 README, 하위 저장소 등록, 경로 정리) |
+| 태그 `real-20261214-before-band` | contact band 이전 실물 상태(이전 `main`) |
+| `real` 브랜치 | 12-17 실물 상태 원본(문서 정리 전) |
+| `exp/*` 브랜치 | 연구 중인 작업 |
+
+평소 작업은 `exp/*` 브랜치에서 합니다. `upload_git.bash`는 작업 공간의 현재 브랜치 이름으로 모든 저장소를 올리고, `main`에서는 실행을 거부합니다.
+`main`은 실물에서 확인한 상태만, 기존 이력 위로 앞으로만 옮깁니다(force push 금지).
