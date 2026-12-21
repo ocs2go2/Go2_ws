@@ -138,11 +138,64 @@ python3 quadruped_ros2_control/scripts/go2_rc_launcher.py    # Unitree 리모컨
 ```
 
 - `prepare_real.bash`는 공식 보행 모드를 해제하므로 로봇이 지지를 잃을 수 있습니다. 로봇을 받치거나 엎드린 상태에서 실행합니다.
-- 리모컨: **START 2초** 시작/정지, **SELECT 2초** blind ↔ perceptive, **SELECT 또는 B** passive, **L2+A** 서기, **L2+Y** OCS2 진입.
-  나머지 조합과 속도 규칙은 리모컨 README에 있습니다.
+- 리모컨 조작은 바로 아래 "리모컨" 절에 있습니다.
 - 키보드로 직접 띄우려면 `ros2 launch ocs2_quadruped_controller real.launch.py network_interface:=enp52s0`(perceptive는 `perceptive:=true`, 지형 지도는 따로 띄움)를 씁니다.
 - 실행마다 `real_logs/<시각>/`에 기록이 남습니다(bag, `wbc_samples.csv`, `sdk_lowstate.csv` 등).
 - contact band 프로필은 perceptive 실행에 `--real-arg real_config_directory:=$HOME/GO2_ws/quadruped_ros2_control/experiments/real_go2/contact_band/profile`을 붙입니다.
+
+### 리모컨
+
+Unitree 무선 리모컨 하나로 제어기를 켜고 끄고, 서고, 걷습니다.
+`go2_rc_launcher.py`가 제어기를 시작·종료하고, 그 안에서 도는 `unitree_joystick_input`이 버튼 조합을 키보드와 같은 명령으로 바꿉니다.
+
+**제어기 켜기·끄기** (버튼을 2초 누르고 있기)
+
+| 리모컨 | 제어기 없음 | 제어기가 엎드려 있음(passive 3초 이상) | 서 있거나 걷는 중 |
+|---|---|---|---|
+| SELECT 또는 B 누름 | – | passive | **passive** |
+| SELECT 2초 | blind ↔ perceptive 선택 | 다른 모드로 다시 시작 | passive(모드는 안 바뀜) |
+| START 2초 | 선택한 모드로 시작 | 제어기 종료 | 거부 |
+
+**자세와 보행**
+
+| 리모컨 | 키보드 | 엎드림(passive) | 고정 자세로 서 있음 | OCS2 보행 중 |
+|---|---|---|---|---|
+| SELECT 또는 B | 1 | – | passive | passive |
+| L2 + A | 2 | 일어서기 | – | stance(제자리에 서기) |
+| L2 + Y | 4 | – | OCS2 진입(standing_trot) | standing_trot |
+| L2 + X | 3 | – | – | trot |
+| L1 + A | 15 | – | – | standing_trot_slow |
+| L1 + X | 9 | – | – | static_walk(속도 × 0.4) |
+
+**스틱**
+
+- 왼쪽 스틱: 위아래 = 앞뒤, 좌우 = 옆걸음. 오른쪽 스틱 좌우 = 회전. 오른쪽 스틱 위아래는 쓰지 않습니다.
+- 기울인 만큼 빨라집니다. 가운데(데드존 0.08 안)는 정확히 0이고, 끝까지 기울이면 최대 속도(0.5 m/s, 1.57 rad/s)입니다.
+- L1 또는 R1을 누른 채 움직이면 절반 속도입니다(끝까지 기울여 0.25 m/s). static_walk에서는 0.4 × 0.5 = 0.2배가 됩니다.
+- 조합 버튼을 누른 뒤에는 두 스틱을 가운데로 돌려놓을 때까지 속도가 0입니다. 시작할 때와 리모컨 신호가 0.25초 이상 끊긴 뒤에도 같습니다.
+
+**보통 순서**
+
+1. 로봇을 엎드린 상태로 두고 `prepare_real.bash`를 실행한 뒤 런처를 띄웁니다. perceptive로 시작하려면 `--mode perceptive`를 붙입니다.
+2. **START 2초**로 제어기를 시작합니다. 터미널에 파란 **BLIND** 또는 노란 **PERCEPTIVE** 줄과 현재 상태가 나오고, 음성으로도 알려 줍니다.
+3. **L2 + A**로 일어섭니다. 자세가 가라앉으면 **L2 + Y**로 OCS2에 들어갑니다(standing_trot).
+   perceptive는 첫 지형 지도가 도착할 때까지("terrain map received") L2 + Y가 막혀 있습니다. 일어서기는 그 전에도 됩니다.
+4. 스틱으로 움직입니다. 좁거나 불안한 곳에서는 L1 + A(standing_trot_slow), L1 + X(static_walk)나 절반 속도를 씁니다.
+5. 끝낼 때는 **SELECT**(또는 B)로 엎드리고, 3초 뒤 **START 2초**로 제어기를 끕니다.
+   모드를 바꾸려면 엎드린 상태에서 **SELECT 2초**를 누릅니다(다른 모드로 다시 시작).
+6. 런처 터미널에서 Ctrl+C를 누르면 passive로 엎드리게 하고, 엎드릴 때까지(최대 4초) 기다린 뒤 모두 종료합니다.
+
+**알아둘 것**
+
+- SELECT 또는 B는 어느 상태에서든, 다른 버튼과 같이 눌러도 바로 passive입니다. 이상하면 이것부터 누르세요.
+- 제어기가 떠 있을 때 길게 누르기(SELECT·START 2초)는 엎드린 뒤 3초가 지나야 받아들여집니다. 그래서 멈추려고 SELECT를 오래 눌러도 제어기가 다른 모드로 다시 시작되지 않습니다.
+- 제어기가 도는 중에 리모컨 신호가 끊기면 속도 0 명령을 한 번 보냅니다. 걷기만 멈추고 passive가 되지는 않습니다.
+- 다른 제어기가 이미 돌고 있으면 START가 거부됩니다. 공식 보행 모드가 해제되지 않았으면 `real.launch.py`가 시작을 거부합니다.
+- 리모컨은 조작 중에만 명령을 보내므로, 리모컨을 놓고 있을 때는 키보드도 함께 쓸 수 있습니다.
+- 처음 쓰기 전에는 리모컨만 따로 확인합니다. 로봇은 엎드린 채 공식 모드를 해제하고, 제어기 없이 `ros2 launch unitree_joystick_input joystick.launch.py`를 띄웁니다.
+  `ros2 topic echo /control_input`으로 모든 조합, 두 스틱, 리모컨 끄기를 봅니다.
+  로봇 펌웨어도 같은 리모컨을 읽으므로, 끝나고 `ros2 run hardware_unitree_mujoco go2_mode_check enp52s0`가 여전히 RELEASED인지 확인합니다.
+- 로봇 없이 연습하려면 `--backend mujoco`를 붙입니다. 실물 설정으로 MuJoCo에서 돌고, 리모컨 대신 `/unitree_rc/fake_input`(`sensor_msgs/Joy`)을 읽습니다.
 
 ## 실물에서 알아둘 것
 
