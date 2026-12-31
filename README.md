@@ -6,10 +6,10 @@ Unitree Go2를 OCS2 MPC와 WBC(whole-body control)로 걷게 하는 ROS 2 Humble
 - **blind**: 지형 정보 없이 걷습니다.
 - **perceptive**: L1 LiDAR로 만든 지형 지도를 보고 발 디딜 곳을 고릅니다.
 
-이 `main`은 **2026-12-17 실물 상태**입니다(태그 `platform-20261217`).
-연구 중인 기능은 `exp/*` 브랜치에 있고, `main`에는 실물에서 확인한 상태만 올립니다.
+이 `jetson` 브랜치는 **로봇에 실린 Jetson 전용**입니다. 랜 포트, 최대 속도, MPC 설정의 기본값이 Jetson에 맞춰져 있습니다.
+연구실 PC에서는 `main`이나 `dev`를 씁니다.
 
-로봇에 실린 Jetson에 설치할 때는 [Jetson에 설치하기](#jetson에-설치하기)를 따릅니다.
+처음 설치할 때는 [Jetson에 설치하기](#jetson에-설치하기)를 따릅니다.
 
 ## 구성
 
@@ -109,7 +109,7 @@ CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --symlink-install --parallel-workers 1
     elevation_mapping_cupy/sensor_processing/semantic_sensor ros2_numpy
 ```
 
-**6. 실물 계획 모델의 CppAD 캐시** (실물 PC에서 한 번)
+**6. 실물 계획 모델의 CppAD 캐시** (Jetson에서 한 번)
 
 실물 프로필은 별도 모델(`go2_m16p20_dx+08mm.urdf`)을 쓰며, 그 캐시가 없으면 `real.launch.py`가 시작하지 않습니다.
 
@@ -120,7 +120,7 @@ ros2 run ocs2_quadruped_controller planning_model_prebuild $D/config/real/ocs2 $
 ros2 run ocs2_quadruped_controller planning_model_prebuild --perceptive $D/config/real/ocs2 $D/urdf/go2_m16p20_dx+08mm.urdf
 ```
 
-두 번째 줄은 perceptive용이며 약 80초 걸립니다. 캐시가 없으면 `real.launch.py`가 필요한 명령을 그대로 출력하고 멈춥니다.
+첫 줄은 Jetson에서 약 7분 걸렸습니다. 두 번째 줄은 perceptive용이며 PC에서 약 80초 걸립니다. 캐시가 없으면 `real.launch.py`가 필요한 명령을 그대로 출력하고 멈춥니다.
 
 ## 실행
 
@@ -143,18 +143,22 @@ ros2 run keyboard_input keyboard_input
 
 ### 실물
 
-PC를 유선(`enp52s0`)으로 로봇에 연결합니다. PC 주소는 `192.168.123.99/24`, 로봇은 `192.168.123.161`입니다.
+로봇에 실린 Jetson에서 실행합니다. 로봇과는 랜 포트 `enP8p1s0`으로 연결되어 있습니다(Jetson `192.168.123.18`, 로봇 `192.168.123.161`).
+SSH로 접속했다면 `tmux`를 열고 그 안에서 실행합니다. 밖에서 실행하면 SSH가 끊길 때 런처가 엎드리는 절차 없이 바로 종료됩니다.
 
 ```bash
 cd ~/GO2_ws
-source quadruped_ros2_control/scripts/prepare_real.bash      # 네트워크 설정 + 공식 보행 모드 해제 (sudo)
+source quadruped_ros2_control/scripts/prepare_real.bash      # 로봇 연결 확인 + 공식 보행 모드 해제. RELEASED가 나와야 합니다
 python3 quadruped_ros2_control/scripts/go2_rc_launcher.py    # Unitree 리모컨으로 시작·정지
 ```
 
-- `prepare_real.bash`는 공식 보행 모드를 해제하므로 로봇이 지지를 잃을 수 있습니다. 로봇을 받치거나 엎드린 상태에서 실행합니다.
+- `prepare_real.bash`는 공식 보행 모드를 해제하므로 로봇이 지지를 잃을 수 있습니다. 로봇을 받치거나 엎드린 상태에서 실행합니다. 네트워크 설정은 바꾸지 않습니다.
+- 공식 보행 모드가 해제됐는지는 런처와 `real.launch.py`가 확인하지 않습니다. 시작하기 전에 항상 `RELEASED`를 봅니다.
+- 런처 기본값은 최대 속도 0.2 m/s(`--speed-scale 0.4`), RViz·음성 안내·진단 기록 끔입니다. 한 번만 바꿀 때는 뒤에 붙입니다(예: `--speed-scale 0.3`, `--voice`).
 - 리모컨 조작은 바로 아래 "리모컨" 절에 있습니다.
-- 키보드로 직접 띄우려면 `ros2 launch ocs2_quadruped_controller real.launch.py network_interface:=enp52s0`(perceptive는 `perceptive:=true`, 지형 지도는 따로 띄움)를 씁니다.
-- 실행마다 `real_logs/<시각>/`에 기록이 남습니다(bag, `wbc_samples.csv`, `sdk_lowstate.csv` 등).
+- 키보드로 직접 띄우려면 `ros2 launch ocs2_quadruped_controller real.launch.py`(perceptive는 `perceptive:=true`, 지형 지도는 따로 띄움)를 씁니다.
+- 진단 기록은 `--real-arg record_diagnostics:=true`로 켭니다. `real_logs/<시각>/`에 남습니다(bag, `wbc_samples.csv`, `sdk_lowstate.csv` 등).
+  Jetson 시뮬레이션에서 기록을 켜면 센서 값이 늦어져 워치독이 작동한 적이 있고, 실물에서는 아직 켜 보지 않았습니다.
 - contact band 프로필은 perceptive 실행에 `--real-arg real_config_directory:=$HOME/GO2_ws/quadruped_ros2_control/experiments/real_go2/contact_band/profile`을 붙입니다.
 
 ### 리모컨
@@ -184,14 +188,14 @@ Unitree 무선 리모컨 하나로 제어기를 켜고 끄고, 서고, 걷습니
 **스틱**
 
 - 왼쪽 스틱: 위아래 = 앞뒤, 좌우 = 옆걸음. 오른쪽 스틱 좌우 = 회전. 오른쪽 스틱 위아래는 쓰지 않습니다.
-- 기울인 만큼 빨라집니다. 가운데(데드존 0.08 안)는 정확히 0이고, 끝까지 기울이면 최대 속도(0.5 m/s, 1.57 rad/s)입니다.
-- L1 또는 R1을 누른 채 움직이면 절반 속도입니다(끝까지 기울여 0.25 m/s). static_walk에서는 0.4 × 0.5 = 0.2배가 됩니다.
+- 기울인 만큼 빨라집니다. 가운데(데드존 0.08 안)는 정확히 0이고, 끝까지 기울이면 0.2 m/s, 0.63 rad/s입니다(제어기 최대 0.5 m/s, 1.57 rad/s에 `--speed-scale` 0.4를 곱한 값).
+- L1 또는 R1을 누른 채 움직이면 절반 속도입니다(끝까지 기울여 0.1 m/s). static_walk에서는 0.4 × 0.5 = 0.2배가 됩니다.
 - 조합 버튼을 누른 뒤에는 두 스틱을 가운데로 돌려놓을 때까지 속도가 0입니다. 시작할 때와 리모컨 신호가 0.25초 이상 끊긴 뒤에도 같습니다.
 
 **보통 순서**
 
 1. 로봇을 엎드린 상태로 두고 `prepare_real.bash`를 실행한 뒤 런처를 띄웁니다. perceptive로 시작하려면 `--mode perceptive`를 붙입니다.
-2. **START 2초**로 제어기를 시작합니다. 터미널에 파란 **BLIND** 또는 노란 **PERCEPTIVE** 줄과 현재 상태가 나오고, 음성으로도 알려 줍니다.
+2. **START 2초**로 제어기를 시작합니다. 터미널에 파란 **BLIND** 또는 노란 **PERCEPTIVE** 줄과 현재 상태가 나옵니다. `--voice`를 붙이면 Jetson에서 음성으로도 알려 줍니다.
 3. **L2 + A**로 일어섭니다. 자세가 가라앉으면 **L2 + Y**로 OCS2에 들어갑니다(standing_trot).
    perceptive는 첫 지형 지도가 도착할 때까지("terrain map received") L2 + Y가 막혀 있습니다. 일어서기는 그 전에도 됩니다.
 4. 스틱으로 움직입니다. 좁거나 불안한 곳에서는 L1 + A(standing_trot_slow), L1 + X(static_walk)나 절반 속도를 씁니다.
@@ -204,22 +208,20 @@ Unitree 무선 리모컨 하나로 제어기를 켜고 끄고, 서고, 걷습니
 - SELECT 또는 B는 어느 상태에서든, 다른 버튼과 같이 눌러도 바로 passive입니다. 이상하면 이것부터 누르세요.
 - 제어기가 떠 있을 때 길게 누르기(SELECT·START 2초)는 엎드린 뒤 3초가 지나야 받아들여집니다. 그래서 멈추려고 SELECT를 오래 눌러도 제어기가 다른 모드로 다시 시작되지 않습니다.
 - 제어기가 도는 중에 리모컨 신호가 끊기면 속도 0 명령을 한 번 보냅니다. 걷기만 멈추고 passive가 되지는 않습니다.
-- 다른 제어기가 이미 돌고 있으면 START가 거부됩니다. 공식 보행 모드가 해제되지 않았으면 `real.launch.py`가 시작을 거부합니다.
+- 다른 제어기가 이미 돌고 있으면 START가 거부됩니다. 공식 보행 모드가 켜져 있는지는 확인하지 않습니다.
 - 리모컨은 조작 중에만 명령을 보내므로, 리모컨을 놓고 있을 때는 키보드도 함께 쓸 수 있습니다.
 - 처음 쓰기 전에는 리모컨만 따로 확인합니다. 로봇은 엎드린 채 공식 모드를 해제하고, 제어기 없이 `ros2 launch unitree_joystick_input joystick.launch.py`를 띄웁니다.
   `ros2 topic echo /control_input`으로 모든 조합, 두 스틱, 리모컨 끄기를 봅니다.
-  로봇 펌웨어도 같은 리모컨을 읽으므로, 끝나고 `ros2 run hardware_unitree_mujoco go2_mode_check enp52s0`가 여전히 RELEASED인지 확인합니다.
+  로봇 펌웨어도 같은 리모컨을 읽으므로, 끝나고 `ros2 run hardware_unitree_mujoco go2_mode_check enP8p1s0`가 여전히 RELEASED인지 확인합니다.
 - 로봇 없이 연습하려면 `--backend mujoco`를 붙입니다. 실물 설정으로 MuJoCo에서 돌고, 리모컨 대신 `/unitree_rc/fake_input`(`sensor_msgs/Joy`)을 읽습니다.
 
 ## Jetson에 설치하기
 
 로봇에 실린 Jetson에서 제어기를 직접 돌릴 때의 순서입니다. Ubuntu 22.04에 ROS 2 Humble(`ros-humble-ros-base` 이상)을 깔아 두고 시작합니다.
 
-**Jetson 실기에서는 아직 해 보지 않은 절차입니다.** 2026-12-31까지 확인한 것은 다음과 같습니다.
-
-- 빌드 0, 1, 2단계는 빈 Ubuntu 22.04(x86, Docker)에서 됐습니다.
-- ARM64 에뮬레이션에서는 `unitree_sdk2`, qpOASES, HPIPM과 OCS2 기본 패키지가 빌드되고 HPIPM 시험 7개를 통과했습니다. 제어기 전체는 아직 ARM64에서 빌드하지 않았습니다.
-- MPC가 Jetson에서 제때 풀리는지는 모릅니다. 아래 "계산 시간 확인"에서 잽니다.
+2026-12-31에 Jetson Orin Nano 8 GB(JetPack 6)에서 이 순서로 설치했고, 실물에서 서기와 걷기(blind, 약 90초)까지 확인했습니다.
+그 빌드에는 4의 `-DCMAKE_BUILD_TYPE=Release`가 아직 없었습니다. 그렇게 빌드한 Jetson은 perceptive를 쓰기 전에 이 옵션으로 다시 빌드합니다.
+지형 지도(빌드 5단계)와 perceptive는 Jetson에서 아직 해 보지 않았습니다.
 
 **1. 받기**
 
@@ -237,42 +239,49 @@ git clone -b jetson --recurse-submodules https://github.com/ocs2go2/Go2_ws.git ~
 - 3(MuJoCo)은 건너뜁니다. 시뮬레이터는 화면이 있어야 돕니다.
 - 5(지형 지도)는 perceptive에만 필요하므로 blind로 걷는 것을 확인한 뒤에 합니다. CUDA 12가 있어야 합니다(JetPack 6).
 - 6의 캐시는 Jetson에서 만듭니다. PC의 `~/ocs2_cpp_ad`는 PC의 CPU용으로 컴파일된 것이라 복사해도 쓸 수 없습니다. blind만 쓸 때는 첫 줄만 실행합니다.
+  Jetson에서는 `CACHE_READY`가 나온 뒤 프로그램이 오류(abort)로 끝나지만 캐시는 만들어져 있습니다. 제어기도 종료할 때 같은 식으로 끝날 수 있는데, 로봇 연결을 끊은 뒤의 일입니다.
 - 병렬 수 2는 늘리지 않습니다. 파일 하나를 컴파일하는 데 메모리를 3.6 GB 쓰는 것도 있습니다(`ocs2_centroidal_model`, PC에서 측정).
-  Jetson 메모리가 8 GB면(`free -h`) 4의 `CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2`를 `CMAKE_BUILD_PARALLEL_LEVEL=1 MAKEFLAGS=-j1`로 바꿉니다.
+  Jetson 메모리가 8 GB면(`free -h`) 4의 `CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2`를 `CMAKE_BUILD_PARALLEL_LEVEL=1 MAKEFLAGS=-j1`로 바꾸고, 먼저 swap을 8 GB 켭니다(재부팅하면 꺼집니다).
+  `sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile`
   컴파일러가 `Killed`로 끝나면 메모리가 부족한 것입니다. 같은 명령을 다시 실행하면 이어서 빌드합니다.
 
-**3. 로봇에서 서기**
+**3. 실시간 우선순위** (한 번만, 재부팅해야 적용됩니다)
 
-`ip -br addr`에서 `192.168.123.x`가 붙은 이름을 찾습니다. 아래의 `eth0`와 다른 절에 나오는 `enp52s0`를 이 이름으로 바꿉니다.
+제어기가 CPU를 먼저 쓰게 합니다. 이 설정이 없으면 다른 프로그램에 밀려 MPC가 늦어집니다. 재부팅한 뒤 `ulimit -r`이 95면 됩니다.
+
+```bash
+echo -e "unitree - rtprio 95\nunitree - memlock unlimited" | sudo tee /etc/security/limits.d/go2-rt.conf
+sudo reboot
+```
+
+**4. 로봇에서 서기**
+
+`ip -br addr`에서 `enP8p1s0`에 `192.168.123.18`이 붙어 있는지 봅니다. 포트 이름이 다른 Jetson이면 두 명령에 그 이름을 줍니다(`prepare_real.bash <포트>`, `--interface <포트>`).
 로봇을 엎드려 놓고, `tmux`를 연 뒤 그 안에서 실행합니다.
 
 ```bash
 cd ~/GO2_ws
-source quadruped_ros2_control/scripts/prepare_real.bash --env-only
-ros2 run hardware_unitree_mujoco go2_mode_check eth0 --release      # 공식 보행 모드 해제, RELEASED가 나와야 합니다
-python3 quadruped_ros2_control/scripts/go2_rc_launcher.py --interface eth0 --rviz false \
-  --real-arg stance_only:=true
+source quadruped_ros2_control/scripts/prepare_real.bash      # RELEASED가 나와야 합니다
+python3 quadruped_ros2_control/scripts/go2_rc_launcher.py --real-arg stance_only:=true
 ```
 
-- `UNKNOWN`이 나오면 로봇과 통신이 안 되는 것입니다. 네트워크 이름부터 다시 봅니다.
-- `prepare_real.bash`에는 꼭 `--env-only`를 붙입니다. 빼면 유선 주소를 `192.168.123.99`로 바꾸므로 그 선으로 접속한 SSH가 끊깁니다.
-- `tmux` 밖에서 실행하면 SSH가 끊길 때 런처가 엎드리는 절차 없이 바로 종료됩니다.
+- `UNKNOWN`이 나오면 로봇과 통신이 안 되는 것입니다. 로봇 전원과 랜선부터 봅니다.
 - `stance_only:=true`는 네 발로 서 있기만 하는 시험입니다. 걸음 선택과 스틱을 무시합니다.
 
-**4. 계산 시간 확인**
+**5. 계산 시간 확인**
 
 [리모컨](#리모컨)의 보통 순서대로 START 2초, L2 + A, L2 + Y를 누르면 MPC가 돌기 시작하고 터미널에 1초마다 아래 값이 나옵니다.
 
-| 출력 | 맞아야 하는 값 | 연구실 PC(2026-12-21 실물) |
-|---|---|---|
-| `[MPC timing]`의 `solve_ms` 가운데 값(평균) | 25 ms보다 넉넉히 작게 | 10–11 ms |
-| `[MPC timing]`의 `solve_hz` | 40 | 39.9 |
-| `[MPC timing]`의 `deadline_rate` | 100% | 100% |
-| `DIAGNOSTICS samples`의 `lowcmd` | 1초에 약 1000씩 증가(제어 주기 1 kHz) | 988–1001 |
+| 출력 | 맞아야 하는 값 | Jetson(2026-12-31 실물) | 연구실 PC(2026-12-21 실물) |
+|---|---|---|---|
+| `[MPC timing]`의 `solve_ms` 가운데 값(평균) | 25 ms보다 넉넉히 작게 | 걷기 평균 13.2 ms, 최대 19.6 ms | 10–11 ms |
+| `[MPC timing]`의 `solve_hz` | 40 | 40 | 39.9 |
+| `[MPC timing]`의 `deadline_rate` | 100% | 100% | 100% |
 
 - 맞지 않으면 걷지 말고 SELECT로 엎드립니다. `sudo nvpmodel -q`로 전원 모드를 확인해 가장 빠른 모드로 바꾸고, `sudo jetson_clocks`를 실행한 뒤 다시 잽니다. CPU 최고 속도는 전원 모드가 정합니다.
-- 그래도 느리면 HPIPM과 BLASFEO를 ARM 전용 커널로 바꾸는 것이 다음 순서입니다. 지금은 범용 C 코드로 빌드합니다.
+- 그래도 느리면 HPIPM과 BLASFEO를 ARM 전용 커널로 바꾸는 방법이 남아 있습니다. 지금은 범용 C 코드로 빌드합니다. 다만 QP 풀이는 MPC 시간의 17%쯤이라(2026-12-31 측정) 줄어드는 시간은 많아야 2–3 ms입니다.
 - 맞으면 `--real-arg stance_only:=true`를 빼고 blind로 걷고, 그다음 perceptive로 갑니다. 단계마다 같은 값을 다시 봅니다.
+- MPC 반복은 Jetson에서 1회입니다(`config/real/ocs2/task.info`의 `sqpIteration`). PC와 같은 2회로는 26.5 ms가 걸려 늦습니다.
 
 ## 실물에서 알아둘 것
 
@@ -302,7 +311,7 @@ python3 quadruped_ros2_control/scripts/go2_rc_launcher.py --interface eth0 --rvi
 | `main`, 태그 `platform-20261217` | 12-17 실물 상태 + 문서 정리(이 README, 하위 저장소 등록, 경로 정리) |
 | 태그 `real-20261214-before-band` | contact band 이전 실물 상태(이전 `main`) |
 | `dev` 브랜치 | 실물 실험에 쓰는 최신 상태. 실물에서 확인되면 `main`으로 올립니다(2026-12-31까지 이름은 `real`) |
-| `jetson` 브랜치 | 로봇에 실린 Jetson(ARM64)용. `dev`에 빌드 수정(HPIPM, qpOASES)을 더한 것이며, 로봇에서 확인되면 `dev`로 합칩니다. 설치 순서는 이 브랜치의 README에 있습니다 |
+| `jetson` 브랜치 | 로봇에 실린 Jetson(ARM64) 전용. `dev`에 빌드 수정(HPIPM, qpOASES)과 Jetson 기본값을 더한 것입니다. `dev`의 변경은 이 브랜치로 합치고, 반대로는 PC에서도 쓸 수정만 골라 옮깁니다. 설치 순서는 이 브랜치의 README에 있습니다 |
 | `exp/*` 브랜치 | 연구 중인 작업 |
 
 평소 작업은 `exp/*` 브랜치에서 합니다. `upload_git.bash`는 작업 공간의 현재 브랜치 이름으로 모든 저장소를 올리고, `main`에서는 실행을 거부합니다.
