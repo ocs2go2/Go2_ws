@@ -233,7 +233,9 @@ git clone -b jetson --recurse-submodules https://github.com/ocs2go2/Go2_ws.git ~
 - 3(MuJoCo)은 건너뜁니다. 시뮬레이터는 화면이 있어야 돕니다.
 - 5(지형 지도)는 perceptive에만 필요하므로 blind로 걷는 것을 확인한 뒤에 합니다. CUDA 12가 있어야 합니다(JetPack 6).
 - 6의 캐시는 Jetson에서 만듭니다. PC의 `~/ocs2_cpp_ad`는 PC의 CPU용으로 컴파일된 것이라 복사해도 쓸 수 없습니다. blind만 쓸 때는 첫 줄만 실행합니다.
-- 병렬 수 2는 늘리지 않습니다. 파일 하나를 컴파일하는 데 메모리를 1.3 GB 쓰는 것도 있습니다.
+- 병렬 수 2는 늘리지 않습니다. 파일 하나를 컴파일하는 데 메모리를 3.6 GB 쓰는 것도 있습니다(`ocs2_centroidal_model`, PC에서 측정).
+  Jetson 메모리가 8 GB면(`free -h`) 4의 `CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2`를 `CMAKE_BUILD_PARALLEL_LEVEL=1 MAKEFLAGS=-j1`로 바꿉니다.
+  컴파일러가 `Killed`로 끝나면 메모리가 부족한 것입니다. 같은 명령을 다시 실행하면 이어서 빌드합니다.
 
 **3. 로봇에서 서기**
 
