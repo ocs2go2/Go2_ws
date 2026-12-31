@@ -9,6 +9,8 @@ Unitree Go2를 OCS2 MPC와 WBC(whole-body control)로 걷게 하는 ROS 2 Humble
 이 `main`은 **2026-12-17 실물 상태**입니다(태그 `platform-20261217`).
 연구 중인 기능은 `exp/*` 브랜치에 있고, `main`에는 실물에서 확인한 상태만 올립니다.
 
+로봇에 실린 Jetson에 설치할 때는 [Jetson에 설치하기](#jetson에-설치하기)를 따릅니다.
+
 ## 구성
 
 | 폴더 | 내용 |
@@ -204,6 +206,67 @@ Unitree 무선 리모컨 하나로 제어기를 켜고 끄고, 서고, 걷습니
   `ros2 topic echo /control_input`으로 모든 조합, 두 스틱, 리모컨 끄기를 봅니다.
   로봇 펌웨어도 같은 리모컨을 읽으므로, 끝나고 `ros2 run hardware_unitree_mujoco go2_mode_check enp52s0`가 여전히 RELEASED인지 확인합니다.
 - 로봇 없이 연습하려면 `--backend mujoco`를 붙입니다. 실물 설정으로 MuJoCo에서 돌고, 리모컨 대신 `/unitree_rc/fake_input`(`sensor_msgs/Joy`)을 읽습니다.
+
+## Jetson에 설치하기
+
+로봇에 실린 Jetson에서 제어기를 직접 돌릴 때의 순서입니다. Ubuntu 22.04에 ROS 2 Humble(`ros-humble-ros-base` 이상)을 깔아 두고 시작합니다.
+
+**Jetson 실기에서는 아직 해 보지 않은 절차입니다.** 2026-12-31까지 확인한 것은 다음과 같습니다.
+
+- 빌드 0, 1, 2단계는 빈 Ubuntu 22.04(x86, Docker)에서 됐습니다.
+- ARM64 에뮬레이션에서는 `unitree_sdk2`, qpOASES, HPIPM과 OCS2 기본 패키지가 빌드되고 HPIPM 시험 7개를 통과했습니다. 제어기 전체는 아직 ARM64에서 빌드하지 않았습니다.
+- MPC가 Jetson에서 제때 풀리는지는 모릅니다. 아래 "계산 시간 확인"에서 잽니다.
+
+**1. 받기**
+
+```bash
+sudo apt install gh tmux
+gh auth login        # 저장소가 비공개입니다. 먼저 로그인해 두면 하위 저장소마다 묻지 않습니다
+git clone -b jetson --recurse-submodules https://github.com/ocs2go2/Go2_ws.git ~/GO2_ws
+```
+
+**2. 빌드**
+
+위 [빌드](#빌드)의 0, 1, 2, 4, 6단계를 따르되, 다음을 다르게 합니다.
+
+- 1의 첫 `cmake` 줄에 `-DBUILD_EXAMPLES=OFF`를 붙입니다. 예제는 쓰지 않고, ARM64에서 확인한 것도 이 방식입니다.
+- 3(MuJoCo)은 건너뜁니다. 시뮬레이터는 화면이 있어야 돕니다.
+- 5(지형 지도)는 perceptive에만 필요하므로 blind로 걷는 것을 확인한 뒤에 합니다. CUDA 12가 있어야 합니다(JetPack 6).
+- 6의 캐시는 Jetson에서 만듭니다. PC의 `~/ocs2_cpp_ad`는 PC의 CPU용으로 컴파일된 것이라 복사해도 쓸 수 없습니다. blind만 쓸 때는 첫 줄만 실행합니다.
+- 병렬 수 2는 늘리지 않습니다. 파일 하나를 컴파일하는 데 메모리를 1.3 GB 쓰는 것도 있습니다.
+
+**3. 로봇에서 서기**
+
+`ip -br addr`에서 `192.168.123.x`가 붙은 이름을 찾습니다. 아래의 `eth0`와 다른 절에 나오는 `enp52s0`를 이 이름으로 바꿉니다.
+로봇을 엎드려 놓고, `tmux`를 연 뒤 그 안에서 실행합니다.
+
+```bash
+cd ~/GO2_ws
+source quadruped_ros2_control/scripts/prepare_real.bash --env-only
+ros2 run hardware_unitree_mujoco go2_mode_check eth0 --release      # 공식 보행 모드 해제, RELEASED가 나와야 합니다
+python3 quadruped_ros2_control/scripts/go2_rc_launcher.py --interface eth0 --rviz false \
+  --real-arg stance_only:=true
+```
+
+- `UNKNOWN`이 나오면 로봇과 통신이 안 되는 것입니다. 네트워크 이름부터 다시 봅니다.
+- `prepare_real.bash`에는 꼭 `--env-only`를 붙입니다. 빼면 유선 주소를 `192.168.123.99`로 바꾸므로 그 선으로 접속한 SSH가 끊깁니다.
+- `tmux` 밖에서 실행하면 SSH가 끊길 때 런처가 엎드리는 절차 없이 바로 종료됩니다.
+- `stance_only:=true`는 네 발로 서 있기만 하는 시험입니다. 걸음 선택과 스틱을 무시합니다.
+
+**4. 계산 시간 확인**
+
+[리모컨](#리모컨)의 보통 순서대로 START 2초, L2 + A, L2 + Y를 누르면 MPC가 돌기 시작하고 터미널에 1초마다 아래 값이 나옵니다.
+
+| 출력 | 맞아야 하는 값 | 연구실 PC(2026-12-21 실물) |
+|---|---|---|
+| `[MPC timing]`의 `solve_ms` 가운데 값(평균) | 25 ms보다 넉넉히 작게 | 10–11 ms |
+| `[MPC timing]`의 `solve_hz` | 40 | 39.9 |
+| `[MPC timing]`의 `deadline_rate` | 100% | 100% |
+| `DIAGNOSTICS samples`의 `lowcmd` | 1초에 약 1000씩 증가(제어 주기 1 kHz) | 988–1001 |
+
+- 맞지 않으면 걷지 말고 SELECT로 엎드립니다. `sudo nvpmodel -q`로 전원 모드를 확인해 가장 빠른 모드로 바꾸고, `sudo jetson_clocks`를 실행한 뒤 다시 잽니다. CPU 최고 속도는 전원 모드가 정합니다.
+- 그래도 느리면 HPIPM과 BLASFEO를 ARM 전용 커널로 바꾸는 것이 다음 순서입니다. 지금은 범용 C 코드로 빌드합니다.
+- 맞으면 `--real-arg stance_only:=true`를 빼고 blind로 걷고, 그다음 perceptive로 갑니다. 단계마다 같은 값을 다시 봅니다.
 
 ## 실물에서 알아둘 것
 
