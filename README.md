@@ -35,8 +35,17 @@ git clone --recurse-submodules https://github.com/ocs2go2/Go2_ws.git ~/GO2_ws
 ## 빌드
 
 Ubuntu 22.04, ROS 2 Humble 기준이며 처음 한 번 순서대로 합니다.
-아래 명령은 연구 PC의 빌드 기록에서 옮긴 것이고, 빈 PC에서 처음부터 다시 시험하지는 않았습니다.
+아래 명령은 연구 PC의 빌드 기록에서 옮긴 것입니다. 0, 1, 2단계는 2026-12-31에 빈 Ubuntu 22.04(Docker)에서 확인했고, 4단계는 필요한 apt 패키지가 빠지지 않는 것까지 확인했습니다.
 막히면 `setupguide.md`의 "해결한 문제들"을 먼저 보세요.
+
+**0. 준비** (새로 설치한 시스템에서 한 번)
+
+```bash
+sudo apt install ros-dev-tools ros-humble-rosidl-generator-dds-idl
+sudo rosdep init && rosdep update
+```
+
+두 번째 패키지는 2단계에 필요한데 `rosdep`이 찾아 주지 않으므로 직접 깝니다.
 
 **1. unitree_sdk2** (저장소 안에 설치)
 
