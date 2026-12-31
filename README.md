@@ -80,6 +80,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j2
 cd ~/GO2_ws
 source /opt/ros/humble/setup.bash
 source unitree_ros2/install/local_setup.bash
+export CMAKE_PREFIX_PATH=$HOME/GO2_ws/unitree_sdk2/install:$CMAKE_PREFIX_PATH
 rosdep install --from-paths ocs2_ros2 quadruped_ros2_control --ignore-src -r -y \
   --skip-keys "gz_plugin_vendor gz_sim_vendor"
 CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 colcon build --symlink-install \
@@ -88,6 +89,7 @@ CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 colcon build --symlink-install \
     keyboard_input unitree_joystick_input
 ```
 
+- `CMAKE_PREFIX_PATH` 줄을 빼면 `unitree_joystick_input`이 `unitree_sdk2`를 못 찾아 실패하고, 그 뒤 차례인 제어기도 빌드되지 않습니다.
 - `--base-paths`를 빼면 `elevation_mapping_cupy` 안의 평면 분할 복사본이 먼저 잡혀 빌드가 실패합니다.
 - 병렬 수를 2로 묶습니다. 메모리 16 GB PC에서 제한 없이 빌드하면 메모리가 부족해 다른 프로그램까지 종료됩니다.
 
