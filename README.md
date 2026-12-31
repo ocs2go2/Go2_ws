@@ -86,10 +86,12 @@ rosdep install --from-paths ocs2_ros2 quadruped_ros2_control --ignore-src -r -y 
 CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 colcon build --symlink-install \
   --base-paths ocs2_ros2 quadruped_ros2_control --parallel-workers 1 \
   --packages-up-to ocs2_quadruped_controller hardware_unitree_mujoco go2_description \
-    keyboard_input unitree_joystick_input
+    keyboard_input unitree_joystick_input \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
 
 - `CMAKE_PREFIX_PATH` 줄을 빼면 `unitree_joystick_input`이 `unitree_sdk2`를 못 찾아 실패하고, 그 뒤 차례인 제어기도 빌드되지 않습니다.
+- `-DCMAKE_BUILD_TYPE=Release`를 빼면 8개 패키지가 최적화 없이 컴파일됩니다. 그중 `convex_plane_decomposition`은 perceptive 제어기가 발판마다 쓰며, 다각형 하나를 키우는 데 0.13 ms가 아니라 14 ms가 걸립니다(연구 PC 측정).
 - `--base-paths`를 빼면 `elevation_mapping_cupy` 안의 평면 분할 복사본이 먼저 잡혀 빌드가 실패합니다.
 - 병렬 수를 2로 묶습니다. 메모리 16 GB PC에서 제한 없이 빌드하면 메모리가 부족해 다른 프로그램까지 종료됩니다.
 
