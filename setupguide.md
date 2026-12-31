@@ -1,5 +1,9 @@
 # Unitree MuJoCo + ROS 2 시뮬레이션 환경 가이드
 
+> **시뮬레이션용 문서다(2026년 5월 작성). 빌드와 실물 실행은 [README.md](README.md)를 따른다.**
+> 아래 빌드 명령에는 메모리 부족을 막는 병렬 수 제한과 `unitree_sdk2`, Unitree 메시지 빌드가 없다. 환경 스크립트 예시는 zsh용이지만 지금 `setup_quadruped.sh`는 bash용이다.
+> 지금도 쓰는 부분은 기존 시뮬레이션 실행 방법과 DDS 문제 해결(6, 7절)이다.
+
 이 문서는 두 가지 워크플로우를 다룬다:
 - **워크플로우 A — `unitree_ros2` 직접 CycloneDDS**: 시뮬레이터와 ROS2 노드가 같은 CycloneDDS로 직접 통신 (`stand_go2`, `read_motion_state`, `ros2 topic hz` 등)
 - **워크플로우 B — `quadruped_ros2_control` OCS2 FastDDS**: `hardware_unitree_mujoco` 플러그인이 unitree_sdk2(CycloneDDS 0.10.2) ↔ ROS2(FastDDS) 브릿지 역할. OCS2 MPC 컨트롤러로 로봇 제어
