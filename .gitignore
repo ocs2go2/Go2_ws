@@ -32,3 +32,16 @@ perceptive_locomotion_guide.md
 __pycache__/
 
 *.pyc
+
+# LaTeX intermediates (keep only .tex and .pdf)
+*.aux
+*.fdb_latexmk
+*.fls
+*.out
+*.toc
+*.xdv
+*.synctex.gz
+tex/**/*.log
+
+# Machine-specific build listings
+symlink_install_manifest.txt

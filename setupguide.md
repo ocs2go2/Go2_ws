@@ -290,7 +290,7 @@ ros2 launch ocs2_quadruped_controller gazebo.launch.py pkg_description:=go2_desc
 
 | 위치 | 버전 | 출처 |
 |------|-----|------|
-| `/home/cora/GO2_ws/unitree_sdk2/install/lib/libddsc.so.0` | **0.10.2** | unitree_sdk2 소스 빌드 시 번들된 CycloneDDS |
+| `~/GO2_ws/unitree_sdk2/install/lib/libddsc.so.0` | **0.10.2** | unitree_sdk2 소스 빌드 시 번들된 CycloneDDS |
 | `/opt/ros/humble/lib/x86_64-linux-gnu/libddsc.so.0.10.5` | **0.10.5** | `ros-humble-cyclonedds` apt 패키지 |
 
 `/opt/ros/humble/setup.zsh`를 source하면 `LD_LIBRARY_PATH`에 `/opt/ros/humble/lib`가 들어간다. 기본 빌드는 `DT_RUNPATH`를 쓰는데 이건 **`LD_LIBRARY_PATH`보다 나중에** 탐색됨 → 시스템 0.10.5가 이김. `libunitree_sdk2.a`는 0.10.2 헤더로 컴파일된 템플릿 코드를 포함하므로 런타임에 0.10.5와 ABI 불일치 → `shared_ptr` 소멸자에서 잘못된 메모리 해제.
@@ -324,7 +324,7 @@ target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--disable-new-dtags")
 ```bash
 readelf -d ~/GO2_ws/install/hardware_unitree_mujoco/lib/libhardware_unitree_mujoco.so | grep -E "RPATH|RUNPATH"
 # 기대: RPATH  (RUNPATH가 아닌 RPATH)
-# 경로: /home/cora/GO2_ws/unitree_sdk2/install/lib
+# 경로: ~/GO2_ws/unitree_sdk2/install/lib
 ```
 
 ### 임시 검증용 우회 방법 (참고)

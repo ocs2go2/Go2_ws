@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Usage: bash upload_git.bash
 # Prompts for a separate commit message for each repository with changes.
-# Commits all non-ignored changes, then pushes each repository to org/main.
+# Commits all non-ignored changes, then pushes every repository to org/<branch>,
+# where <branch> is the workspace (top repository) branch, e.g. exp/perceptive-cbf-20261210.
+# main is the lab platform branch: this script refuses to run on it (update main by hand).
 set -euo pipefail
 export GIT_PAGER=cat
 
@@ -18,6 +20,17 @@ repos=(
 )
 
 trap 'printf "\n업로드 중단: %s (줄 %s). 오류를 해결한 뒤 다시 실행하세요.\n" "${repo:-preflight}" "$LINENO" >&2' ERR
+
+# Target branch = the workspace branch, shared by all repositories so its pins stay reachable.
+if ! target="$(git symbolic-ref --quiet --short HEAD)"; then
+  printf '작업 공간이 브랜치에 있지 않습니다(detached HEAD). 작업 브랜치로 바꾼 뒤 실행하세요.\n' >&2
+  exit 1
+fi
+if [[ "$target" == main || "$target" == platform ]]; then
+  printf '%s은(는) 연구실 플랫폼(org/main) 브랜치라 이 스크립트로 올리지 않습니다. 작업 브랜치에서 실행하세요.\n' "$target" >&2
+  exit 1
+fi
+printf '올릴 브랜치: org/%s (모든 저장소)\n' "$target"
 
 # Check local prerequisites before creating any commits.
 for repo in "${repos[@]}"; do
@@ -56,7 +69,7 @@ for repo in "${repos[@]}"; do
     git -C "$repo" commit -m "$message"
   fi
 
-  git -C "$repo" push org HEAD:refs/heads/main
+  git -C "$repo" push org "HEAD:refs/heads/$target"
 done
 
 printf '\n전체 push 완료\n'
