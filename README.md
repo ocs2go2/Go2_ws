@@ -120,7 +120,7 @@ ros2 run ocs2_quadruped_controller planning_model_prebuild $D/config/real/ocs2 $
 ros2 run ocs2_quadruped_controller planning_model_prebuild --perceptive $D/config/real/ocs2 $D/urdf/go2_m16p20_dx+08mm.urdf
 ```
 
-첫 줄은 Jetson에서 약 7분 걸렸습니다. 두 번째 줄은 perceptive용이며 PC에서 약 80초 걸립니다. 캐시가 없으면 `real.launch.py`가 필요한 명령을 그대로 출력하고 멈춥니다.
+첫 줄은 Jetson에서 약 7분 걸렸습니다. 두 번째 줄은 perceptive용이며 PC에서 약 80초, Jetson에서 약 11분 걸립니다. 캐시가 없으면 `real.launch.py`가 필요한 명령을 그대로 출력하고 멈춥니다.
 
 ## 실행
 
@@ -221,7 +221,8 @@ Unitree 무선 리모컨 하나로 제어기를 켜고 끄고, 서고, 걷습니
 
 2026-12-31에 Jetson Orin Nano 8 GB(JetPack 6)에서 이 순서로 설치했고, 실물에서 서기와 걷기(blind, 약 90초)까지 확인했습니다.
 그 빌드에는 4의 `-DCMAKE_BUILD_TYPE=Release`가 아직 없었습니다. 그렇게 빌드한 Jetson은 perceptive를 쓰기 전에 이 옵션으로 다시 빌드합니다.
-지형 지도(빌드 5단계)와 perceptive는 Jetson에서 아직 해 보지 않았습니다.
+perceptive 제어기는 Jetson에서 평지 시뮬레이션으로만 확인했습니다(2026-12-31). MPC가 평균 21–22 ms, 최대 27 ms였고 계산의 99.8% 이상이 25 ms 안에 끝났습니다. 지형 지도 프로그램은 함께 돌리지 않은 값입니다.
+지형 지도(빌드 5단계)와 실물 perceptive는 아직 해 보지 않았습니다. 이때 바꾼 두 가지(상태 신호 수신 우선순위, `mpc_cpu_cores`)는 blind에도 적용되며, 실물에서는 아직 확인하지 않았습니다.
 
 **1. 받기**
 
