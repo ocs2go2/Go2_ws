@@ -15,6 +15,7 @@ contact_timing_uncertainty/
 go2-convex-mpc/
 quadruped_temp/
 tex/
+sim2real-robot-identification/
 
 # Personal working docs (notes / TODOs / plans)
 CLAUDE.md
