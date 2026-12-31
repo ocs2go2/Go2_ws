@@ -19,7 +19,6 @@ Unitree Go2를 OCS2 MPC와 WBC(whole-body control)로 걷게 하는 ROS 2 Humble
 | `unitree_ros2/` | Unitree 메시지(`unitree_go`, `unitree_hg`, `unitree_api`) |
 | `unitree_mujoco/` | MuJoCo 시뮬레이터. 통신 지연 모델과 실험 장면 포함 |
 | `elevation_mapping_cupy/`, `ros2_numpy/` | 지형 지도(upstream 그대로). perceptive 실물에만 필요합니다 |
-| `tex/` | 정리 문서: OCS2 MPC 수식, Robust Phase 흐름, perceptive 기준 궤적과 발 디딤 제약 |
 | `setupguide.md` | 시뮬레이션 환경 상세 안내(DDS 라이브러리 충돌, 해결한 문제들) |
 
 ## 받기
@@ -223,7 +222,7 @@ Unitree 무선 리모컨 하나로 제어기를 켜고 끄고, 서고, 걷습니
 |---|---|
 | `main`, 태그 `platform-20261217` | 12-17 실물 상태 + 문서 정리(이 README, 하위 저장소 등록, 경로 정리) |
 | 태그 `real-20261214-before-band` | contact band 이전 실물 상태(이전 `main`) |
-| `real` 브랜치 | 12-17 실물 상태 원본(문서 정리 전) |
+| `dev` 브랜치 | 실물 실험에 쓰는 최신 상태. 실물에서 확인되면 `main`으로 올립니다(2026-12-31까지 이름은 `real`) |
 | `exp/*` 브랜치 | 연구 중인 작업 |
 
 평소 작업은 `exp/*` 브랜치에서 합니다. `upload_git.bash`는 작업 공간의 현재 브랜치 이름으로 모든 저장소를 올리고, `main`에서는 실행을 거부합니다.
